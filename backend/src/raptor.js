@@ -1,201 +1,254 @@
-// Time utilities for HH:MM:SS conversion to seconds from midnight
-export function timeToSec(timeStr) {
-  if (typeof timeStr === 'number') return timeStr;
-  const [h, m, s] = timeStr.split(':').map(Number);
+/**
+ * RAPTOR (Round-Based Public Transit Routing) Algorithm Implementation
+ */
+
+/**
+ * Converts a time string (HH:MM:SS or HH:MM) to total seconds from midnight.
+ * @param {string|number} time 
+ * @returns {number}
+ */
+export function timeToSeconds(time) {
+  if (typeof time === 'number') return time;
+  if (!time) return Infinity;
+  const parts = time.split(':').map(Number);
+  const h = parts[0] || 0;
+  const m = parts[1] || 0;
+  const s = parts[2] || 0;
   return h * 3600 + m * 60 + s;
 }
 
-export function secToTime(sec) {
-  if (sec === Infinity || sec === null) return '--:--:--';
-  const h = Math.floor(sec / 3600).toString().padStart(2, '0');
-  const m = Math.floor((sec % 3600) / 60).toString().padStart(2, '0');
-  const s = Math.floor(sec % 60).toString().padStart(2, '0');
+/**
+ * Converts total seconds from midnight to formatted HH:MM:SS string.
+ * @param {number} totalSeconds 
+ * @returns {string|null}
+ */
+export function secondsToTime(totalSeconds) {
+  if (totalSeconds === Infinity || totalSeconds === null || isNaN(totalSeconds)) return null;
+  const h = Math.floor(totalSeconds / 3600).toString().padStart(2, '0');
+  const m = Math.floor((totalSeconds % 3600) / 60).toString().padStart(2, '0');
+  const s = Math.floor(totalSeconds % 60).toString().padStart(2, '0');
   return `${h}:${m}:${s}`;
 }
 
 /**
- * RAPTOR Algorithm Implementation based on Algorithm 1[cite: 3]
+ * Finds the earliest trip et(r, p_i) on route r departing from stop p_i at or after minDepTime.
  */
-export function runRaptor(networkData, sourceStop, targetStop, departureTimeStr, maxRounds = 4) {
-  const { stops, routes, footpaths } = networkData;
-  const depTimeSec = timeToSec(departureTimeStr);
+function findEarliestTrip(trips, stopId, minDepTime) {
+  let earliestTrip = null;
+  let minTime = Infinity;
 
-  // Pre-index routes by stop
-  const routesServingStop = {};
-  stops.forEach(s => (routesServingStop[s.id] = []));
-  routes.forEach(route => {
-    route.stops.forEach((stopId, idx) => {
-      routesServingStop[stopId].push({ route, idx });
+  for (const trip of trips) {
+    const st = trip.stoptimes.find(s => s.stopId === stopId);
+    if (st && st.dep >= minDepTime) {
+      if (st.dep < minTime) {
+        minTime = st.dep;
+        earliestTrip = { trip, depTime: st.dep };
+      }
+    }
+  }
+
+  return earliestTrip;
+}
+
+/**
+ * Reconstructs the multi-transfer journey from target stop backwards.
+ */
+function reconstructJourney(parent, tau, targetStopId, maxTransfers) {
+  let bestK = -1;
+  let minArr = Infinity;
+
+  for (let k = 0; k <= maxTransfers; k++) {
+    if (tau[k] && tau[k][targetStopId] !== undefined && tau[k][targetStopId] < minArr) {
+      minArr = tau[k][targetStopId];
+      bestK = k;
+    }
+  }
+
+  if (bestK === -1 || minArr === Infinity) return null;
+
+  const itinerary = [];
+  let currentStop = targetStopId;
+  let currentK = bestK;
+
+  while (currentK > 0 && currentStop) {
+    const leg = parent[currentK] ? parent[currentK][currentStop] : null;
+    if (!leg) break;
+
+    itinerary.unshift({
+      round: currentK,
+      transferType: leg.transferType,
+      fromStop: leg.fromStop,
+      toStop: leg.toStop,
+      routeId: leg.routeId || null,
+      tripId: leg.tripId || null,
+      depTime: secondsToTime(leg.depTime),
+      arrTime: secondsToTime(leg.arrTime),
+      depTimeSec: leg.depTime,
+      arrTimeSec: leg.arrTime,
+      durationSeconds: leg.arrTime - leg.depTime
     });
-  });
 
-  // Pre-index footpaths by stop
-  const footpathsFromStop = {};
-  stops.forEach(s => (footpathsFromStop[s.id] = []));
-  footpaths.forEach(fp => {
-    footpathsFromStop[fp.from].push(fp);
-  });
+    currentStop = leg.fromStop;
+    currentK--;
+  }
 
-  // Multilabel state: tau[k][stopId] = earliest arrival time at round k[cite: 2, 3]
-  const tau = Array.from({ length: maxRounds + 1 }, () => ({}));
-  const tauStar = {}; // Best overall arrival time per stop[cite: 2, 3]
-  const parent = Array.from({ length: maxRounds + 1 }, () => ({}));
+  return itinerary;
+}
 
-  stops.forEach(s => {
-    for (let k = 0; k <= maxRounds; k++) tau[k][s.id] = Infinity;
-    tauStar[s.id] = Infinity;
-  });
+/**
+ * Executes the RAPTOR routing algorithm.
+ */
+export function runRaptor({
+  sourceStopId,
+  targetStopId,
+  departureTime,
+  routes,
+  stopRoutes,
+  footpaths = {},
+  maxTransfers = 4,
+  transferBufferSeconds = 0
+}) {
+  const tauDeparture = typeof departureTime === 'string' ? timeToSeconds(departureTime) : departureTime;
 
-  // Initialization[cite: 2, 3]
-  tau[0][sourceStop] = depTimeSec;
-  tauStar[sourceStop] = depTimeSec;
-  let markedStops = new Set([sourceStop]);
+  const tau = Array.from({ length: maxTransfers + 1 }, () => ({}));
+  const tauStar = {};
+  const parent = Array.from({ length: maxTransfers + 1 }, () => ({}));
+  let markedStops = new Set();
 
-  for (let k = 1; k <= maxRounds; k++) {
-    // Copy forward previous round arrival times[cite: 2]
-    stops.forEach(s => {
-      tau[k][s.id] = tau[k - 1][s.id];
-    });
+  tau[0][sourceStopId] = tauDeparture;
+  tauStar[sourceStopId] = tauDeparture;
+  markedStops.add(sourceStopId);
 
-    // Step 1: Accumulate routes serving marked stops[cite: 3]
-    const Q = new Map(); // route.id -> boarding stopId
-    markedStops.forEach(p => {
-      (routesServingStop[p] || []).forEach(({ route }) => {
-        if (Q.has(route.id)) {
-          const existingStop = Q.get(route.id);
-          const existingIdx = route.stops.indexOf(existingStop);
-          const currentIdx = route.stops.indexOf(p);
-          if (currentIdx < existingIdx) Q.set(route.id, p);
+  for (let k = 1; k <= maxTransfers; k++) {
+    const Q = new Map();
+
+    for (const p of markedStops) {
+      const servingRoutes = stopRoutes[p] || [];
+      for (const routeId of servingRoutes) {
+        const route = routes[routeId];
+        if (!route || !route.stops) continue;
+
+        if (Q.has(routeId)) {
+          const existingStop = Q.get(routeId);
+          const idxExisting = route.stops.indexOf(existingStop);
+          const idxCurrent = route.stops.indexOf(p);
+
+          if (idxCurrent !== -1 && idxCurrent < idxExisting) {
+            Q.set(routeId, p);
+          }
         } else {
-          Q.set(route.id, p);
+          Q.set(routeId, p);
         }
-      });
-    });
+      }
+    }
 
     markedStops.clear();
 
-    // Step 2: Traverse each route[cite: 3]
-    Q.forEach((boardingStop, routeId) => {
-      const route = routes.find(r => r.id === routeId);
-      let t = null; // Current trip
-      let boardStopId = null;
-      let boardTime = null;
+    for (const [routeId, boardFromStop] of Q.entries()) {
+      const route = routes[routeId];
+      if (!route || !route.stops || !route.trips) continue;
 
-      const startIndex = route.stops.indexOf(boardingStop);
+      let t = null;
+      let boardStop = null;
+      let boardDepTime = Infinity;
+
+      const startIndex = route.stops.indexOf(boardFromStop);
+      if (startIndex === -1) continue;
+
       for (let i = startIndex; i < route.stops.length; i++) {
         const pi = route.stops[i];
+        const tauKMinus1 = tau[k - 1][pi] !== undefined ? tau[k - 1][pi] : Infinity;
 
-        // Evaluate arrival if on a trip[cite: 3]
         if (t !== null) {
-          const st = t.stop_times.find(s => s.stop_id === pi);
-          const arrSec = timeToSec(st.arr);
-          const targetCap = targetStop ? tauStar[targetStop] : Infinity;
+          const stopTime = t.stoptimes.find(st => st.stopId === pi);
+          if (stopTime) {
+            const arrT = stopTime.arr;
+            const tauStarPi = tauStar[pi] !== undefined ? tauStar[pi] : Infinity;
+            const tauStarPt = tauStar[targetStopId] !== undefined ? tauStar[targetStopId] : Infinity;
 
-          if (arrSec < Math.min(tauStar[pi], targetCap)) {
-            tau[k][pi] = arrSec;
-            tauStar[pi] = arrSec;
-            parent[k][pi] = {
-              type: 'TRANSIT',
-              fromStop: boardStopId,
-              toStop: pi,
-              routeId: route.id,
-              tripId: t.id,
-              boardTime,
-              arrTime: arrSec
-            };
-            markedStops.add(pi);
+            if (arrT < Math.min(tauStarPi, tauStarPt)) {
+              tau[k][pi] = arrT;
+              tauStar[pi] = arrT;
+              parent[k][pi] = {
+                fromStop: boardStop,
+                toStop: pi,
+                routeId,
+                tripId: t.tripId,
+                depTime: boardDepTime,
+                arrTime: arrT,
+                transferType: 'transit'
+              };
+              markedStops.add(pi);
+            }
           }
         }
 
-        // Can we catch an earlier trip?[cite: 3]
-        const prevArr = tau[k - 1][pi];
-        if (prevArr !== Infinity) {
-          const et = route.trips.find(trip => {
-            const st = trip.stop_times.find(s => s.stop_id === pi);
-            return timeToSec(st.dep) >= prevArr;
-          });
+        if (tauKMinus1 !== Infinity) {
+          const minDepTime = tauKMinus1 + transferBufferSeconds;
+          let currentTripDep = Infinity;
 
-          if (et) {
-            t = et;
-            boardStopId = pi;
-            boardTime = timeToSec(et.stop_times.find(s => s.stop_id === pi).dep);
+          if (t !== null) {
+            const currentStopTime = t.stoptimes.find(st => st.stopId === pi);
+            if (currentStopTime) currentTripDep = currentStopTime.dep;
+          }
+
+          if (t === null || minDepTime < currentTripDep) {
+            const earliest = findEarliestTrip(route.trips, pi, minDepTime);
+            if (earliest) {
+              t = earliest.trip;
+              boardStop = pi;
+              boardDepTime = earliest.depTime;
+            }
           }
         }
       }
-    });
+    }
 
-    // Step 3: Footpaths[cite: 2, 3]
     const footpathMarked = new Set();
-    markedStops.forEach(p => {
-      (footpathsFromStop[p] || []).forEach(fp => {
-        const walkArr = tau[k][p] + fp.duration_sec;
-        if (walkArr < tau[k][fp.to]) {
-          tau[k][fp.to] = walkArr;
-          tauStar[fp.to] = Math.min(tauStar[fp.to], walkArr);
-          parent[k][fp.to] = {
-            type: 'FOOTPATH',
+    for (const p of markedStops) {
+      const arrAtP = tau[k][p];
+      if (arrAtP === undefined) continue;
+
+      const neighborFootpaths = footpaths[p] || [];
+      for (const fp of neighborFootpaths) {
+        const pPrime = fp.toStopId;
+        const walkDuration = fp.durationSeconds;
+        const arrAtPPrime = arrAtP + walkDuration;
+
+        const currentKArr = tau[k][pPrime] !== undefined ? tau[k][pPrime] : Infinity;
+        const tauStarPt = tauStar[targetStopId] !== undefined ? tauStar[targetStopId] : Infinity;
+
+        if (arrAtPPrime < currentKArr && arrAtPPrime < tauStarPt) {
+          tau[k][pPrime] = arrAtPPrime;
+          if (arrAtPPrime < (tauStar[pPrime] || Infinity)) {
+            tauStar[pPrime] = arrAtPPrime;
+          }
+          parent[k][pPrime] = {
             fromStop: p,
-            toStop: fp.to,
-            duration: fp.duration_sec,
-            arrTime: walkArr
+            toStop: pPrime,
+            depTime: arrAtP,
+            arrTime: arrAtPPrime,
+            transferType: 'footpath'
           };
-          footpathMarked.add(fp.to);
+          footpathMarked.add(pPrime);
         }
-      });
-    });
+      }
+    }
 
-    footpathMarked.forEach(s => markedStops.add(s));
+    footpathMarked.forEach(stop => markedStops.add(stop));
 
-    // Stopping criterion[cite: 3]
     if (markedStops.size === 0) break;
   }
 
-  // Backtrack optimal journey
-  const journey = reconstructPath(parent, tau, sourceStop, targetStop, maxRounds);
+  const journey = reconstructJourney(parent, tau, targetStopId, maxTransfers);
 
   return {
-    source: sourceStop,
-    target: targetStop,
-    departureTime: departureTimeStr,
-    arrivalTime: secToTime(tauStar[targetStop]),
-    durationMinutes: tauStar[targetStop] !== Infinity ? Math.round((tauStar[targetStop] - depTimeSec) / 60) : null,
-    journey
+    sourceStopId,
+    targetStopId,
+    departureTime: secondsToTime(tauDeparture),
+    earliestArrivalTime: secondsToTime(tauStar[targetStopId]),
+    earliestArrivalSeconds: tauStar[targetStopId],
+    journey,
+    labels: tau
   };
-}
-
-function reconstructPath(parent, tau, source, target, maxRounds) {
-  if (!target) return [];
-  
-  let bestRound = -1;
-  let minArr = Infinity;
-
-  for (let k = 1; k <= maxRounds; k++) {
-    if (tau[k][target] < minArr) {
-      minArr = tau[k][target];
-      bestRound = k;
-    }
-  }
-
-  if (bestRound === -1 || minArr === Infinity) return [];
-
-  const legs = [];
-  let currStop = target;
-  let currRound = bestRound;
-
-  while (currStop !== source && currRound > 0) {
-    const leg = parent[currRound][currStop];
-    if (!leg) {
-      currRound--;
-      continue;
-    }
-    legs.unshift({
-      ...leg,
-      boardTimeFormatted: leg.boardTime ? secToTime(leg.boardTime) : null,
-      arrTimeFormatted: secToTime(leg.arrTime)
-    });
-    currStop = leg.fromStop;
-    if (leg.type === 'TRANSIT') currRound--;
-  }
-
-  return legs;
 }
