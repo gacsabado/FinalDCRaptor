@@ -5,7 +5,6 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { performance } from 'perf_hooks';
 import { loadRoutesData } from './dataLoader.js';
-import { runRaptor } from './raptor.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,13 +16,21 @@ app.use(cors());
 app.use(express.json());
 
 const dataDir = path.join(__dirname, '../data/routes-main');
-const { routes, stopRoutes, footpaths } = loadRoutesData(dataDir);
+const { routes, stopRoutes } = loadRoutesData(dataDir);
 
-// Haversine distance in meters
+// -------------------------------------------------------------------
+// 1. FAST HAVERSINE & BOUNDING BOX PRE-FILTER
+// -------------------------------------------------------------------
 function getHaversineDistance(lat1, lon1, lat2, lon2) {
+  const dLatDeg = Math.abs(lat2 - lat1);
+  const dLonDeg = Math.abs(lon2 - lon1);
+
+  // Fast Bounding Box Pre-Filter (1500m ~ 0.015 degrees)
+  if (dLatDeg > 0.015 || dLonDeg > 0.015) return Infinity;
+
   const R = 6371000;
-  const dLat = (lat2 - lat1) * Math.PI / 180;
-  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const dLat = dLatDeg * Math.PI / 180;
+  const dLon = dLonDeg * Math.PI / 180;
   const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
             Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
             Math.sin(dLon / 2) * Math.sin(dLon / 2);
@@ -36,37 +43,93 @@ function calculateWalkingMinutes(distanceMeters) {
   return Math.max(1, Math.ceil((distanceMeters / 100) * 2));
 }
 
-// OSRM Foot Routing API
+// -------------------------------------------------------------------
+// 2. PARALLELIZED OSRM ROUTING WITH STRICT 250ms TIMEOUT & CACHE
+// -------------------------------------------------------------------
+const osrmCache = new Map();
+
 async function fetchWalkingGeometry(lat1, lon1, lat2, lon2) {
+  const cacheKey = `${lat1.toFixed(4)},${lon1.toFixed(4)}->${lat2.toFixed(4)},${lon2.toFixed(4)}`;
+  if (osrmCache.has(cacheKey)) {
+    return osrmCache.get(cacheKey);
+  }
+
+  const dist = getHaversineDistance(lat1, lon1, lat2, lon2);
+  const fallbackDistanceMeters = dist === Infinity ? 0 : Math.round(dist);
+  const fallbackResult = {
+    coordinates: [[lon1, lat1], [lon2, lat2]],
+    distanceMeters: fallbackDistanceMeters,
+    durationMins: calculateWalkingMinutes(fallbackDistanceMeters)
+  };
+
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 250); // Strict 250ms max network wait
+
     const url = `https://router.project-osrm.org/route/v1/foot/${lon1},${lat1};${lon2},${lat2}?overview=full&geometries=geojson`;
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: controller.signal });
+    clearTimeout(timeoutId);
+
     if (response.ok) {
       const data = await response.json();
       if (data.routes && data.routes.length > 0) {
         const distanceMeters = Math.round(data.routes[0].distance);
         const durationMins = calculateWalkingMinutes(distanceMeters);
-        return {
+        const result = {
           coordinates: data.routes[0].geometry.coordinates,
           distanceMeters,
           durationMins
         };
+        osrmCache.set(cacheKey, result);
+        return result;
       }
     }
   } catch (err) {
-    console.warn('OSRM foot routing fallback to straight line:', err.message);
+    // Instant fallback to straight line on network latency/timeout
   }
 
-  const dist = getHaversineDistance(lat1, lon1, lat2, lon2);
-  const distanceMeters = Math.round(dist);
-  return {
-    coordinates: [[lon1, lat1], [lon2, lat2]],
-    distanceMeters,
-    durationMins: calculateWalkingMinutes(distanceMeters)
-  };
+  osrmCache.set(cacheKey, fallbackResult);
+  return fallbackResult;
 }
 
-// Slice polyline coordinates strictly between boarding and alighting stops
+// -------------------------------------------------------------------
+// 3. SPATIAL INDEXING & PRE-COMPUTED TRANSFER GRAPH
+// -------------------------------------------------------------------
+const allStopsMap = new Map();
+const stopTransfersIndex = new Map();
+
+function buildSpatialIndexes() {
+  console.log('Building spatial indexes & pre-calculating transfer map...');
+  const allStops = [];
+
+  Object.values(routes).forEach(route => {
+    const stopsList = (route.namedStops && route.namedStops.length > 0) ? route.namedStops : route.rawStops;
+    stopsList.forEach(s => {
+      if (!allStopsMap.has(s.id)) {
+        allStopsMap.set(s.id, s);
+        allStops.push(s);
+      }
+    });
+  });
+
+  allStops.forEach(s1 => {
+    const nearby = [];
+    allStops.forEach(s2 => {
+      if (s1.id !== s2.id) {
+        const dist = getHaversineDistance(s1.lat, s1.lng, s2.lat, s2.lng);
+        if (dist <= 400) {
+          nearby.push({ stop: s2, dist });
+        }
+      }
+    });
+    stopTransfersIndex.set(s1.id, nearby);
+  });
+
+  console.log(`Pre-indexed ${allStops.length} stops and built transfer graph.`);
+}
+
+buildSpatialIndexes();
+
 function getSlicedLineCoordinates(route, origIndex, destIndex) {
   const stopsList = (route.namedStops && route.namedStops.length > 0) ? route.namedStops : route.rawStops;
   const origStop = stopsList[origIndex];
@@ -303,7 +366,9 @@ app.get('/api/routes/:id/geojson', (req, res) => {
   });
 });
 
-// Trip Planner Endpoint with Transfer Count Detailed Logging
+// -------------------------------------------------------------------
+// HIGH-PERFORMANCE TRIP PLANNER ENDPOINT
+// -------------------------------------------------------------------
 app.post('/api/plan-trip', async (req, res) => {
   const heapBefore = process.memoryUsage();
   const startTime = performance.now();
@@ -322,7 +387,6 @@ app.post('/api/plan-trip', async (req, res) => {
 
   const routeList = Object.values(routes);
 
-  // Benchmarking Counters
   const nearbyOriginStops = new Set();
   const nearbyDestStops = new Set();
   const candidateRoutes = new Set();
@@ -409,7 +473,7 @@ app.post('/api/plan-trip', async (req, res) => {
     }
   });
 
-  // 2. Double Ride Routes (1 Transfer / 2 Buses)
+  // 2. Double Ride Search via Transfer Graph
   for (let i = 0; i < routeList.length; i++) {
     const r1 = routeList[i];
     const stops1 = (r1.namedStops && r1.namedStops.length > 0) ? r1.namedStops : r1.rawStops;
@@ -457,13 +521,16 @@ app.post('/api/plan-trip', async (req, res) => {
 
       for (let t1 = origIdx + 1; t1 < stops1.length; t1++) {
         const s1 = stops1[t1];
-        for (let t2 = 0; t2 < destIdx; t2++) {
-          const s2 = stops2[t2];
-          const dist = getHaversineDistance(s1.lat, s1.lng, s2.lat, s2.lng);
-          if (dist < minTransferDist && dist <= 400) {
-            minTransferDist = dist;
-            bestT1Idx = t1;
-            bestT2Idx = t2;
+        const nearbyTransfers = stopTransfersIndex.get(s1.id) || [];
+
+        for (const tr of nearbyTransfers) {
+          const t2Idx = stops2.findIndex(s2 => s2.id === tr.stop.id);
+          if (t2Idx !== -1 && t2Idx < destIdx) {
+            if (tr.dist < minTransferDist) {
+              minTransferDist = tr.dist;
+              bestT1Idx = t1;
+              bestT2Idx = t2Idx;
+            }
           }
         }
       }
@@ -494,7 +561,7 @@ app.post('/api/plan-trip', async (req, res) => {
           duplicateOptionsRemoved++;
         } else {
           rawCandidates.push({
-            transfersCount: 1, // Double ride = 1 transfer
+            transfersCount: 1,
             transfersLabel: "1 Transfer",
             code: `Bus ${r1.code || r1.id} → Bus ${r2.code || r2.id}`,
             titleCode: `Bus ${r1.code || r1.id} → Bus ${r2.code || r2.id}`,
@@ -538,110 +605,138 @@ app.post('/api/plan-trip', async (req, res) => {
   rawCandidates.sort((a, b) => a.transfersCount - b.transfersCount);
   const selectedCandidates = rawCandidates.slice(0, 4);
 
-  const processedOptions = await Promise.all(
-    selectedCandidates.map(async (cand) => {
-      const timelineSteps = [];
-      let totalTime = 0;
+  // -------------------------------------------------------------------
+  // FULLY PARALLELIZED OSRM WALK FETCHES ACROSS ALL TOP CANDIDATES
+  // -------------------------------------------------------------------
+  const walkPromises = [];
 
-      const walk1 = await fetchWalkingGeometry(
+  selectedCandidates.forEach(cand => {
+    // 1. Initial walk to board leg 1
+    walkPromises.push(
+      fetchWalkingGeometry(
         origLat, origLng,
         cand.legs[0].boardingStop.lat, cand.legs[0].boardingStop.lng
-      );
-      totalTime += walk1.durationMins;
+      )
+    );
 
-      timelineSteps.push({
-        type: 'walk',
-        walkType: 'walk_origin',
-        title: `Walk ${walk1.durationMins} min`,
-        subtitle: `${originLocation.name || 'Origin'} → ${cand.legs[0].boardingStop.name}`,
-        distanceMeters: walk1.distanceMeters,
-        durationMins: walk1.durationMins,
-        coordinates: walk1.coordinates,
-        color: '#3b82f6'
-      });
-
-      totalTime += cand.legs[0].durationMinutes;
-      timelineSteps.push({
-        type: 'bus',
-        code: cand.legs[0].code,
-        name: cand.legs[0].name,
-        boardingStop: cand.legs[0].boardingStop.name,
-        alightingStop: cand.legs[0].alightingStop.name,
-        stopsCount: cand.legs[0].stopsCount,
-        durationMins: cand.legs[0].durationMinutes,
-        startTime: cand.legs[0].startTime,
-        endTime: cand.legs[0].endTime,
-        color: cand.legs[0].color
-      });
-
-      if (cand.legs.length > 1) {
-        const transferWalk = await fetchWalkingGeometry(
+    // 2. Transfer walk if double ride
+    if (cand.legs.length > 1) {
+      walkPromises.push(
+        fetchWalkingGeometry(
           cand.legs[0].alightingStop.lat, cand.legs[0].alightingStop.lng,
           cand.legs[1].boardingStop.lat, cand.legs[1].boardingStop.lng
-        );
-        totalTime += transferWalk.durationMins;
+        )
+      );
+    }
 
-        timelineSteps.push({
-          type: 'walk',
-          walkType: 'walk_transfer',
-          title: `Walk ${transferWalk.durationMins} min`,
-          subtitle: `${cand.legs[0].alightingStop.name} → ${cand.legs[1].boardingStop.name}`,
-          distanceMeters: transferWalk.distanceMeters,
-          durationMins: transferWalk.durationMins,
-          coordinates: transferWalk.coordinates,
-          color: '#d97706'
-        });
-
-        totalTime += cand.legs[1].durationMinutes;
-        timelineSteps.push({
-          type: 'bus',
-          code: cand.legs[1].code,
-          name: cand.legs[1].name,
-          boardingStop: cand.legs[1].boardingStop.name,
-          alightingStop: cand.legs[1].alightingStop.name,
-          stopsCount: cand.legs[1].stopsCount,
-          durationMins: cand.legs[1].durationMinutes,
-          startTime: cand.legs[1].startTime,
-          endTime: cand.legs[1].endTime,
-          color: cand.legs[1].color
-        });
-      }
-
-      const lastLeg = cand.legs[cand.legs.length - 1];
-      const walkDest = await fetchWalkingGeometry(
+    // 3. Final walk from last stop to destination
+    const lastLeg = cand.legs[cand.legs.length - 1];
+    walkPromises.push(
+      fetchWalkingGeometry(
         lastLeg.alightingStop.lat, lastLeg.alightingStop.lng,
         destLat, destLng
-      );
-      totalTime += walkDest.durationMins;
+      )
+    );
+  });
 
+  // Execute all walk queries simultaneously in a single Promise.all
+  const walkGeometries = await Promise.all(walkPromises);
+
+  let walkIdx = 0;
+  const processedOptions = selectedCandidates.map(cand => {
+    const timelineSteps = [];
+    let totalTime = 0;
+
+    // Leg 1 Walk
+    const walk1 = walkGeometries[walkIdx++];
+    totalTime += walk1.durationMins;
+    timelineSteps.push({
+      type: 'walk',
+      walkType: 'walk_origin',
+      title: `Walk ${walk1.durationMins} min`,
+      subtitle: `${originLocation.name || 'Origin'} → ${cand.legs[0].boardingStop.name}`,
+      distanceMeters: walk1.distanceMeters,
+      durationMins: walk1.durationMins,
+      coordinates: walk1.coordinates,
+      color: '#3b82f6'
+    });
+
+    // Leg 1 Bus
+    totalTime += cand.legs[0].durationMinutes;
+    timelineSteps.push({
+      type: 'bus',
+      code: cand.legs[0].code,
+      name: cand.legs[0].name,
+      boardingStop: cand.legs[0].boardingStop.name,
+      alightingStop: cand.legs[0].alightingStop.name,
+      stopsCount: cand.legs[0].stopsCount,
+      durationMins: cand.legs[0].durationMinutes,
+      startTime: cand.legs[0].startTime,
+      endTime: cand.legs[0].endTime,
+      color: cand.legs[0].color
+    });
+
+    // Transfer Walk (Double Ride)
+    if (cand.legs.length > 1) {
+      const transferWalk = walkGeometries[walkIdx++];
+      totalTime += transferWalk.durationMins;
       timelineSteps.push({
         type: 'walk',
-        walkType: 'walk_dest',
-        title: `Walk ${walkDest.durationMins} min`,
-        subtitle: `${lastLeg.alightingStop.name} → ${destinationLocation.name || 'Destination'}`,
-        distanceMeters: walkDest.distanceMeters,
-        durationMins: walkDest.durationMins,
-        coordinates: walkDest.coordinates,
-        color: '#f43f5e'
+        walkType: 'walk_transfer',
+        title: `Walk ${transferWalk.durationMins} min`,
+        subtitle: `${cand.legs[0].alightingStop.name} → ${cand.legs[1].boardingStop.name}`,
+        distanceMeters: transferWalk.distanceMeters,
+        durationMins: transferWalk.durationMins,
+        coordinates: transferWalk.coordinates,
+        color: '#d97706'
       });
 
-      const optionObj = {
-        ...cand,
-        totalDurationMinutes: totalTime,
-        timelineSteps
-      };
+      // Leg 2 Bus
+      totalTime += cand.legs[1].durationMinutes;
+      timelineSteps.push({
+        type: 'bus',
+        code: cand.legs[1].code,
+        name: cand.legs[1].name,
+        boardingStop: cand.legs[1].boardingStop.name,
+        alightingStop: cand.legs[1].alightingStop.name,
+        stopsCount: cand.legs[1].stopsCount,
+        durationMins: cand.legs[1].durationMinutes,
+        startTime: cand.legs[1].startTime,
+        endTime: cand.legs[1].endTime,
+        color: cand.legs[1].color
+      });
+    }
 
-      optionObj.geojson = buildOptionGeoJSON(optionObj, origLat, origLng, destLat, destLng);
-      return optionObj;
-    })
-  );
+    // Final Walk to Destination
+    const walkDest = walkGeometries[walkIdx++];
+    totalTime += walkDest.durationMins;
+    timelineSteps.push({
+      type: 'walk',
+      walkType: 'walk_dest',
+      title: `Walk ${walkDest.durationMins} min`,
+      subtitle: `${cand.legs[cand.legs.length - 1].alightingStop.name} → ${destinationLocation.name || 'Destination'}`,
+      distanceMeters: walkDest.distanceMeters,
+      durationMins: walkDest.durationMins,
+      coordinates: walkDest.coordinates,
+      color: '#f43f5e'
+    });
+
+    const optionObj = {
+      ...cand,
+      totalDurationMinutes: totalTime,
+      timelineSteps
+    };
+
+    optionObj.geojson = buildOptionGeoJSON(optionObj, origLat, origLng, destLat, destLng);
+    return optionObj;
+  });
 
   processedOptions.sort((a, b) => a.totalDurationMinutes - b.totalDurationMinutes);
   if (processedOptions.length > 0) {
     processedOptions[0].isFastest = true;
   }
 
-  // Execution benchmarks
+  // Execution Performance Metrics
   const endTime = performance.now();
   const cpuDiff = process.cpuUsage(cpuStart);
   const heapAfter = process.memoryUsage();
@@ -654,7 +749,6 @@ app.post('/api/plan-trip', async (req, res) => {
   const directCount = processedOptions.filter(o => o.transfersCount === 0).length;
   const doubleRideCount = processedOptions.filter(o => o.transfersCount === 1).length;
 
-  // PRINT SUMMARY & BENCHMARK IN CONSOLE
   console.log(`\n---RAPTOR SEARCH SUMMARY---`);
   console.log(`Options found: ${processedOptions.length}`);
   console.log(`Performance stats: {`);
