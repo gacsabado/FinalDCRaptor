@@ -31,10 +31,9 @@ function getHaversineDistance(lat1, lon1, lat2, lon2) {
   return R * c;
 }
 
-// Walking duration based on ~1 min 15 sec (1.25 min) per 100m
 function calculateWalkingMinutes(distanceMeters) {
   if (distanceMeters <= 5) return 0;
-  return Math.max(1, Math.ceil((distanceMeters / 100) * 1.25));
+  return Math.max(1, Math.ceil((distanceMeters / 100) * 2));
 }
 
 // OSRM Foot Routing API
@@ -382,7 +381,7 @@ app.post('/api/plan-trip', async (req, res) => {
 
       const slicedCoords = getSlicedLineCoordinates(r, bestOrigIndex, bestDestIndex);
       const busStopsCount = bestDestIndex - bestOrigIndex;
-      const busDurationMins = Math.max(5, busStopsCount * 3);
+      const busDurationMins = Math.max(5, busStopsCount * 7);
 
       rawCandidates.push({
         transfersCount: 0,
