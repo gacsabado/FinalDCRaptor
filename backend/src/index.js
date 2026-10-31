@@ -543,10 +543,10 @@ app.post('/api/plan-trip', async (req, res) => {
         stopsUpdated += (bestT1Idx - origIdx + 1) + (destIdx - bestT2Idx + 1);
 
         const leg1Stops = bestT1Idx - origIdx;
-        const leg1Duration = Math.max(4, leg1Stops * 3);
+        const leg1Duration = Math.max(5, leg1Stops * 7);
 
         const leg2Stops = destIdx - bestT2Idx;
-        const leg2Duration = Math.max(4, leg2Stops * 3);
+        const leg2Duration = Math.max(5, leg2Stops * 7);
 
         const slicedCoords1 = getSlicedLineCoordinates(r1, origIdx, bestT1Idx);
         const slicedCoords2 = getSlicedLineCoordinates(r2, bestT2Idx, destIdx);
