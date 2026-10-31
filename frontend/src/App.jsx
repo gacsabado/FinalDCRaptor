@@ -28,6 +28,8 @@ function MapClickPicker({ mapPickingMode, onMapLocationPicked }) {
       const formattedName = `Selected Location (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
       onMapLocationPicked({
         name: formattedName,
+        label: formattedName,
+        address: 'Davao City, Davao del Sur',
         lat,
         lng,
         isCustom: true
@@ -122,6 +124,7 @@ function LocationSearchDropdown({
           if (Array.isArray(data)) {
             const places = data.map(item => ({
               name: item.display_name.split(',')[0],
+              label: item.display_name.split(',')[0],
               address: item.display_name,
               lat: parseFloat(item.lat),
               lng: parseFloat(item.lon),
@@ -148,6 +151,8 @@ function LocationSearchDropdown({
         const { latitude, longitude } = position.coords;
         onSelectLocation({
           name: 'My Current Location (GPS)',
+          label: 'My Current Location (GPS)',
+          address: 'Davao City, Davao del Sur',
           lat: latitude,
           lng: longitude,
           isCustom: true
@@ -194,10 +199,10 @@ function LocationSearchDropdown({
           </div>
           <div className="truncate">
             <p className="font-extrabold text-slate-900 text-sm truncate leading-tight">
-              {locationValue ? locationValue.name : 'Select location'}
+              {locationValue ? (locationValue.label || locationValue.name) : 'Select location'}
             </p>
             <p className="text-[11px] text-slate-500 font-medium truncate mt-0.5">
-              Davao City, Davao del Sur
+              {locationValue?.address || 'Davao City, Davao del Sur'}
             </p>
           </div>
         </div>
@@ -254,7 +259,7 @@ function LocationSearchDropdown({
                   }}
                   className="px-3 py-2 text-xs hover:bg-blue-50 rounded-xl cursor-pointer"
                 >
-                  <p className="font-bold text-slate-900">{place.name}</p>
+                  <p className="font-bold text-slate-900">{place.label || place.name}</p>
                   <p className="text-[10px] text-slate-500 truncate">{place.address}</p>
                 </div>
               ))}
@@ -267,6 +272,8 @@ function LocationSearchDropdown({
               const stopObj = {
                 stopId: s.properties.id,
                 name: s.properties.name,
+                label: s.properties.name,
+                address: 'Davao City Transit Station',
                 lat: s.geometry.coordinates[1],
                 lng: s.geometry.coordinates[0]
               };
@@ -301,8 +308,23 @@ export default function App() {
   const [stopsList, setStopsList] = useState([]);
   const [routesList, setRoutesList] = useState([]);
 
-  const [originLoc, setOriginLoc] = useState(null);
-  const [destLoc, setDestLoc] = useState(null);
+  // Trip Planner Location States (Toril District Hall -> Roxas Avenue)
+  const [originLoc, setOriginLoc] = useState({
+    lat: 7.0185,
+    lng: 125.4971,
+    name: 'Toril District Hall',
+    label: 'Toril District Hall',
+    address: 'Toril, Davao City, Davao del Sur'
+  });
+
+  const [destLoc, setDestLoc] = useState({
+    lat: 7.0673,
+    lng: 125.6120,
+    name: 'Roxas Avenue',
+    label: 'Roxas Avenue',
+    address: 'Poblacion District, Davao City, Davao del Sur'
+  });
+
   const [mapPickingMode, setMapPickingMode] = useState(null);
 
   const [journeyResult, setJourneyResult] = useState(null);
@@ -335,29 +357,6 @@ export default function App() {
       .then(data => {
         if (data && data.features && data.features.length > 0) {
           setStopsList(data.features);
-
-          const named = data.features.filter(f => {
-            const name = f.properties?.name;
-            return name && !name.toLowerCase().startsWith('station ');
-          });
-
-          const validList = named.length > 0 ? named : data.features;
-          const first = validList[0];
-          const second = validList[Math.min(1, validList.length - 1)];
-
-          setOriginLoc({
-            stopId: first.properties.id,
-            name: first.properties.name,
-            lat: first.geometry.coordinates[1],
-            lng: first.geometry.coordinates[0]
-          });
-
-          setDestLoc({
-            stopId: second.properties.id,
-            name: second.properties.name,
-            lat: second.geometry.coordinates[1],
-            lng: second.geometry.coordinates[0]
-          });
         }
       })
       .catch(err => console.error('Error loading stops:', err));
@@ -370,7 +369,6 @@ export default function App() {
       .catch(err => console.error('Error loading routes:', err));
   }, []);
 
-  // Map Markers: Blue Start Pin, Red Destination Pin, Blue Circles for Stops
   const pointToLayer = useMemo(() => {
     return (feature, latlng) => {
       const prop = feature.properties || {};
@@ -396,7 +394,7 @@ export default function App() {
 
       return L.circleMarker(latlng, {
         radius: 6,
-        fillColor: '#2563eb',
+        fillColor: prop.color || '#2563eb',
         color: '#ffffff',
         weight: 2,
         opacity: 1,
@@ -405,16 +403,23 @@ export default function App() {
     };
   }, []);
 
-  // GeoJSON Polyline Styling: Dashed lines for Walking Legs, Solid Blue for Bus Leg
   const getGeoJsonStyle = feature => {
     const prop = feature.properties || {};
-    if (prop.pathType === 'walk_origin') {
-      return { color: '#3b82f6', weight: 4, dashArray: '6, 8', opacity: 0.9 };
+
+    if (prop.pathType && prop.pathType.startsWith('walk')) {
+      return {
+        color: prop.color || '#3b82f6',
+        weight: 4,
+        dashArray: '6, 8',
+        opacity: 0.9
+      };
     }
-    if (prop.pathType === 'walk_dest') {
-      return { color: '#f43f5e', weight: 4, dashArray: '6, 8', opacity: 0.9 };
-    }
-    return { color: '#2563eb', weight: 6, opacity: 0.9 };
+
+    return {
+      color: prop.color || '#2563eb',
+      weight: 6,
+      opacity: 0.95
+    };
   };
 
   const onEachFeature = useMemo(() => {
@@ -477,7 +482,6 @@ export default function App() {
     setMapPickingMode(null);
   };
 
-  // Search Routes API
   const handleSearchRoutes = async () => {
     if (!originLoc || !destLoc) return;
 
@@ -518,7 +522,6 @@ export default function App() {
     }
   };
 
-  // Handle clicking a recommended option card to show its walking + bus paths on map
   const handleSelectOptionCard = option => {
     setSelectedRouteOption(option);
     setFocusedStop(null);
@@ -551,27 +554,6 @@ export default function App() {
 
   return (
     <div className="flex flex-col h-screen w-screen overflow-hidden bg-slate-100">
-      <header className="h-16 bg-[#0f172a] text-white px-5 flex items-center justify-between shadow-md z-20 shrink-0">
-        <div className="flex items-center space-x-3">
-          <div className="bg-blue-600 p-2.5 rounded-lg flex items-center justify-center w-10 h-10 shrink-0">
-            <svg width="20" height="20" className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7h8m-8 4h8m-4 4h4M5 3h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2z" />
-            </svg>
-          </div>
-          <div>
-            <h1 className="font-bold text-base tracking-wide leading-none">RAPTOR Transit Network</h1>
-            <p className="text-xs text-slate-400 mt-1">Trip planning & route directory</p>
-          </div>
-        </div>
-
-        <button
-          onClick={() => setShowTraffic(!showTraffic)}
-          className="flex items-center space-x-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-3.5 py-2 rounded-md border border-slate-700 transition"
-        >
-          <span className={`w-2.5 h-2.5 rounded-full ${showTraffic ? 'bg-amber-400' : 'bg-slate-500'}`}></span>
-          <span>Traffic Layer {showTraffic ? 'On' : 'Off'}</span>
-        </button>
-      </header>
 
       {mapPickingMode && (
         <div className="bg-amber-500 text-white text-xs font-bold px-4 py-2 text-center z-30 shadow-sm flex items-center justify-center space-x-3">
@@ -585,8 +567,23 @@ export default function App() {
         </div>
       )}
 
-      <div className="flex flex-1 relative overflow-hidden">
+    <div className="flex flex-1 relative overflow-hidden">
         <aside className="w-[420px] bg-white border-r border-slate-200 flex flex-col z-10 shadow-lg shrink-0">
+          
+          {/* Header Title Bar with Proper Spacing */}
+          <div className="flex items-center space-x-3 px-5 py-4 border-b border-slate-100">
+            <div className="bg-blue-600 p-2.5 rounded-xl flex items-center justify-center w-10 h-10 shrink-0 shadow-xs">
+              <svg width="20" height="20" className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7h8m-8 4h8m-4 4h4M5 3h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2z" />
+              </svg>
+            </div>
+            <div>
+              <h1 className="font-extrabold text-slate-900 text-base tracking-wide leading-none">RAPTOR Transit Network</h1>
+              <p className="text-xs text-slate-400 mt-1 font-medium">Trip planning & route directory</p>
+            </div>
+          </div>
+
+          {/* Navigation Tabs */}
           <div className="flex border-b border-slate-200 bg-slate-50 px-3 pt-3">
             <button
               onClick={() => { setActiveTab('planner'); setSelectedRoute(null); setFocusedStop(null); }}
@@ -610,6 +607,7 @@ export default function App() {
             </button>
           </div>
 
+          {/* Tab Content */}
           {activeTab === 'planner' ? (
             <div className="flex-1 overflow-y-auto custom-scrollbar p-5 space-y-4">
               <div className="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-sm space-y-3">
@@ -677,7 +675,6 @@ export default function App() {
                 </div>
               )}
 
-              {/* RECOMMENDED OPTIONS LIST */}
               {journeyResult && journeyResult.recommendedOptions && (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between border-b border-slate-200 pb-2">
@@ -686,67 +683,91 @@ export default function App() {
                     </h3>
                   </div>
 
-                  <div className="space-y-3">
+                  <div className="space-y-4">
                     {journeyResult.recommendedOptions.map((opt, idx) => {
-                      const isSelected = selectedRouteOption?.routeId === opt.routeId;
+                      const isSelected = selectedRouteOption?.code === opt.code;
                       return (
                         <div
                           key={idx}
                           onClick={() => handleSelectOptionCard(opt)}
                           className={`border rounded-2xl p-4 space-y-3 transition cursor-pointer ${
                             isSelected
-                              ? 'bg-blue-50/70 border-blue-600 ring-2 ring-blue-500/20 shadow-md'
-                              : 'bg-white border-slate-200/90 hover:border-blue-400 shadow-2xs hover:shadow-md'
+                              ? 'bg-purple-50/50 border-indigo-600 ring-2 ring-indigo-500/20 shadow-md'
+                              : 'bg-white border-slate-200/90 hover:border-indigo-400 shadow-2xs hover:shadow-md'
                           }`}
                         >
                           <div className="flex items-center justify-between">
                             <div className="flex items-center space-x-2">
-                              <span className="bg-[#4c1d95] text-white text-xs font-bold px-2.5 py-1 rounded-lg">
-                                Bus {opt.code}
+                              <span className="bg-[#7c3aed] text-white text-xs font-bold px-2.5 py-1 rounded-md shadow-2xs">
+                                {opt.transfersLabel}
                               </span>
+
                               {opt.isFastest && (
-                                <span className="bg-emerald-100 text-emerald-800 text-[11px] font-bold px-2 py-0.5 rounded-md flex items-center space-x-1">
+                                <span className="bg-emerald-100 text-emerald-800 text-xs font-bold px-2.5 py-1 rounded-md flex items-center space-x-1">
                                   <span>✨</span>
                                   <span>Fastest Trip</span>
                                 </span>
                               )}
                             </div>
-                            <span className="text-[11px] text-slate-400 font-medium">
-                              • Scheduled
+
+                            <span className="text-xs font-extrabold text-slate-700">
+                              {opt.totalDurationMinutes} mins
                             </span>
                           </div>
 
                           <h4 className="font-extrabold text-slate-900 text-base leading-tight">
-                            {opt.name}
+                            {opt.titleCode || opt.code}
                           </h4>
 
-                          <div className="flex items-center space-x-3 text-xs text-slate-500 font-medium">
-                            <div className="flex items-center space-x-1">
-                              <svg className="w-3.5 h-3.5 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                              </svg>
-                              <span>{opt.totalDurationMinutes} mins total</span>
-                            </div>
-                            <span>📅 {opt.startTime}</span>
-                            <span>🚌 {opt.stopsCount} stops</span>
+                          <div className="space-y-2 pt-1 border-t border-slate-100">
+                            {opt.timelineSteps.map((step, stepIdx) => {
+                              if (step.type === 'walk') {
+                                return (
+                                  <div
+                                    key={stepIdx}
+                                    className="bg-slate-50 border border-slate-200/80 rounded-xl p-3 flex items-center justify-between text-xs"
+                                  >
+                                    <div className="flex items-center space-x-2.5">
+                                      <span className="text-slate-500 text-sm">🚶</span>
+                                      <div>
+                                        <p className="font-bold text-slate-800">{step.title}</p>
+                                        <p className="text-[11px] text-slate-500 font-medium">{step.subtitle}</p>
+                                      </div>
+                                    </div>
+                                    <span className="text-[11px] text-slate-400 font-semibold">{step.distanceMeters} m</span>
+                                  </div>
+                                );
+                              }
+
+                              if (step.type === 'bus') {
+                                return (
+                                  <div
+                                    key={stepIdx}
+                                    className="rounded-xl border border-indigo-200 overflow-hidden bg-white shadow-2xs"
+                                  >
+                                    <div
+                                      className="px-3 py-1.5 text-white text-xs font-bold flex items-center justify-between"
+                                      style={{ backgroundColor: step.color || '#4c1d95' }}
+                                    >
+                                      <span>{step.code} • {step.name}</span>
+                                      <span className="text-[10px] opacity-90">{step.durationMins} mins</span>
+                                    </div>
+
+                                    <div className="p-3 text-xs space-y-1 bg-indigo-50/30">
+                                      <p className="text-slate-700">Board: <strong className="text-slate-900">{step.boardingStop}</strong></p>
+                                      <p className="text-slate-700">Get off: <strong className="text-slate-900">{step.alightingStop}</strong></p>
+                                      <div className="text-[11px] text-indigo-700 font-bold pt-1">
+                                        ⏱️ {step.startTime} → {step.endTime}
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              }
+
+                              return null;
+                            })}
                           </div>
 
-                          {/* WALKING PATH BREAKDOWN INSIDE OPTION CARD */}
-                          <div className="pt-2 border-t border-slate-100 space-y-1.5 text-xs">
-                            {opt.walkToBoardingMeters > 10 && (
-                              <div className="text-blue-700 font-medium flex items-center space-x-1.5">
-                                <span>🚶</span>
-                                <span>Walk <strong>{opt.walkToBoardingMeters} m</strong> ({opt.walkToBoardingMins} min) to {opt.boardingStop.name}</span>
-                              </div>
-                            )}
-
-                            {opt.walkToDestMeters > 10 && (
-                              <div className="text-rose-600 font-medium flex items-center space-x-1.5">
-                                <span>🚶</span>
-                                <span>Walk <strong>{opt.walkToDestMeters} m</strong> ({opt.walkToDestMins} min) from {opt.alightingStop.name} to destination</span>
-                              </div>
-                            )}
-                          </div>
                         </div>
                       );
                     })}
@@ -889,6 +910,18 @@ export default function App() {
 
         <main className="flex-1 h-full w-full relative bg-slate-200">
           <MapContainer center={[7.0722, 125.6131]} zoom={14} style={{ width: '100%', height: '100%' }}>
+            
+            {/* Top-Right Floating Control */}
+            <div className="absolute top-4 right-4 z-[1000]">
+              <button
+                onClick={() => setShowTraffic(!showTraffic)}
+                className="flex items-center space-x-2 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 text-xs font-bold px-3.5 py-2 rounded-xl border border-slate-700 shadow-md transition cursor-pointer"
+              >
+                <span className={`w-2.5 h-2.5 rounded-full ${showTraffic ? 'bg-amber-400' : 'bg-slate-500'}`}></span>
+                <span>Traffic Layer {showTraffic ? 'On' : 'Off'}</span>
+              </button>
+            </div>
+
             <TileLayer
               attribution='&copy; <a href="https://maps.google.com">Google Maps</a>'
               url={showTraffic ? "https://{s}.google.com/vt/lyrs=m,traffic&x={x}&y={y}&z={z}" : "https://{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}"}

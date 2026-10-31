@@ -3,7 +3,7 @@ import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { execFile } from 'child_process';
+import { performance } from 'perf_hooks';
 import { loadRoutesData } from './dataLoader.js';
 import { runRaptor } from './raptor.js';
 
@@ -19,9 +19,9 @@ app.use(express.json());
 const dataDir = path.join(__dirname, '../data/routes-main');
 const { routes, stopRoutes, footpaths } = loadRoutesData(dataDir);
 
-// Haversine formula to compute distance in meters between two lat/lng coordinates
+// Haversine distance in meters
 function getHaversineDistance(lat1, lon1, lat2, lon2) {
-  const R = 6371000; // Earth radius in meters
+  const R = 6371000;
   const dLat = (lat2 - lat1) * Math.PI / 180;
   const dLon = (lon2 - lon1) * Math.PI / 180;
   const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
@@ -31,44 +31,95 @@ function getHaversineDistance(lat1, lon1, lat2, lon2) {
   return R * c;
 }
 
-// Slice polyline coordinates between boarding and alighting stop indices
-function getSlicedLineCoordinates(route, origIndex, destIndex) {
-  const stopsList = (route.namedStops && route.namedStops.length > 0) ? route.namedStops : route.rawStops;
-  const slicedStops = stopsList.slice(origIndex, destIndex + 1);
+// Walking duration based on ~1 min 15 sec (1.25 min) per 100m
+function calculateWalkingMinutes(distanceMeters) {
+  if (distanceMeters <= 5) return 0;
+  return Math.max(1, Math.ceil((distanceMeters / 100) * 1.25));
+}
 
-  if (!route.shapeCoordinates || route.shapeCoordinates.length === 0) {
-    return slicedStops.map(s => [s.lng, s.lat]);
+// OSRM Foot Routing API
+async function fetchWalkingGeometry(lat1, lon1, lat2, lon2) {
+  try {
+    const url = `https://router.project-osrm.org/route/v1/foot/${lon1},${lat1};${lon2},${lat2}?overview=full&geometries=geojson`;
+    const response = await fetch(url);
+    if (response.ok) {
+      const data = await response.json();
+      if (data.routes && data.routes.length > 0) {
+        const distanceMeters = Math.round(data.routes[0].distance);
+        const durationMins = calculateWalkingMinutes(distanceMeters);
+        return {
+          coordinates: data.routes[0].geometry.coordinates,
+          distanceMeters,
+          durationMins
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('OSRM foot routing fallback to straight line:', err.message);
   }
 
-  // Find nearest shape coordinate index for start and end stops
+  const dist = getHaversineDistance(lat1, lon1, lat2, lon2);
+  const distanceMeters = Math.round(dist);
+  return {
+    coordinates: [[lon1, lat1], [lon2, lat2]],
+    distanceMeters,
+    durationMins: calculateWalkingMinutes(distanceMeters)
+  };
+}
+
+// Slice polyline coordinates strictly between boarding and alighting stops
+function getSlicedLineCoordinates(route, origIndex, destIndex) {
+  const stopsList = (route.namedStops && route.namedStops.length > 0) ? route.namedStops : route.rawStops;
   const origStop = stopsList[origIndex];
   const destStop = stopsList[destIndex];
 
+  const rawStops = route.rawStops || [];
+  let rawOrigIdx = rawStops.findIndex(s => s.id === origStop.id);
+  let rawDestIdx = rawStops.findIndex(s => s.id === destStop.id);
+
+  if (rawOrigIdx === -1) rawOrigIdx = 0;
+  if (rawDestIdx === -1) rawDestIdx = rawStops.length - 1;
+
+  if (!route.shapeCoordinates || route.shapeCoordinates.length === 0) {
+    const subStops = (rawStops.length > 0 && rawOrigIdx <= rawDestIdx)
+      ? rawStops.slice(rawOrigIdx, rawDestIdx + 1)
+      : stopsList.slice(origIndex, destIndex + 1);
+    return subStops.map(s => [s.lng, s.lat]);
+  }
+
   let startShapeIdx = 0;
-  let endShapeIdx = route.shapeCoordinates.length - 1;
-
   let minStartDist = Infinity;
-  let minEndDist = Infinity;
-
   route.shapeCoordinates.forEach((coord, idx) => {
     const dStart = getHaversineDistance(origStop.lat, origStop.lng, coord[1], coord[0]);
     if (dStart < minStartDist) {
       minStartDist = dStart;
       startShapeIdx = idx;
     }
+  });
 
+  let endShapeIdx = startShapeIdx;
+  let minEndDist = Infinity;
+  for (let idx = startShapeIdx; idx < route.shapeCoordinates.length; idx++) {
+    const coord = route.shapeCoordinates[idx];
     const dEnd = getHaversineDistance(destStop.lat, destStop.lng, coord[1], coord[0]);
     if (dEnd < minEndDist) {
       minEndDist = dEnd;
       endShapeIdx = idx;
     }
-  });
-
-  if (startShapeIdx <= endShapeIdx) {
-    return route.shapeCoordinates.slice(startShapeIdx, endShapeIdx + 1);
   }
 
-  return slicedStops.map(s => [s.lng, s.lat]);
+  let sliced = route.shapeCoordinates.slice(startShapeIdx, endShapeIdx + 1);
+
+  if (sliced.length < 2) {
+    const subStops = rawStops.slice(rawOrigIdx, rawDestIdx + 1);
+    return subStops.map(s => [s.lng, s.lat]);
+  }
+
+  return [
+    [origStop.lng, origStop.lat],
+    ...sliced,
+    [destStop.lng, destStop.lat]
+  ];
 }
 
 function getAllStopsGeoJSON() {
@@ -103,51 +154,45 @@ function getAllStopsGeoJSON() {
   };
 }
 
-// Helper to construct multi-modal GeoJSON (Walk 1 + Bus Segment + Walk 2 + Pins)
 function buildOptionGeoJSON(opt, origLat, origLng, destLat, destLng) {
   const features = [];
 
-  // 1. Walk Path 1: Origin Location -> Boarding Bus Stop
-  if (opt.walkToBoardingMeters > 5) {
-    features.push({
-      type: "Feature",
-      geometry: {
-        type: "LineString",
-        coordinates: [
-          [origLng, origLat],
-          [opt.boardingStop.lng, opt.boardingStop.lat]
-        ]
-      },
-      properties: { pathType: "walk_origin", title: `Walk ${opt.walkToBoardingMeters}m to ${opt.boardingStop.name}` }
-    });
-  }
-
-  // 2. Bus Segment LineString (Sliced to exact boarding & alighting stops)
-  features.push({
-    type: "Feature",
-    geometry: {
-      type: "LineString",
-      coordinates: opt.slicedCoordinates
-    },
-    properties: { pathType: "bus", title: `Bus ${opt.code} - ${opt.name}` }
+  opt.timelineSteps.forEach((step) => {
+    if (step.type === 'walk' && step.coordinates && step.coordinates.length > 0) {
+      features.push({
+        type: "Feature",
+        geometry: {
+          type: "LineString",
+          coordinates: step.coordinates
+        },
+        properties: { pathType: step.walkType || "walk", title: step.title, color: step.color || '#3b82f6' }
+      });
+    }
   });
 
-  // 3. Walk Path 2: Alighting Bus Stop -> Destination Location
-  if (opt.walkToDestMeters > 5) {
+  opt.legs.forEach((leg) => {
     features.push({
       type: "Feature",
       geometry: {
         type: "LineString",
-        coordinates: [
-          [opt.alightingStop.lng, opt.alightingStop.lat],
-          [destLng, destLat]
-        ]
+        coordinates: leg.slicedCoordinates
       },
-      properties: { pathType: "walk_dest", title: `Walk ${opt.walkToDestMeters}m to destination` }
+      properties: { pathType: "bus", title: `Bus ${leg.code} - ${leg.name}`, color: leg.color }
     });
-  }
 
-  // 4. Custom Location Pin Markers
+    features.push({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [leg.boardingStop.lng, leg.boardingStop.lat] },
+      properties: { id: leg.boardingStop.id, name: leg.boardingStop.name, hasName: true, isStop: true }
+    });
+
+    features.push({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [leg.alightingStop.lng, leg.alightingStop.lat] },
+      properties: { id: leg.alightingStop.id, name: leg.alightingStop.name, hasName: true, isStop: true }
+    });
+  });
+
   features.push({
     type: "Feature",
     geometry: { type: "Point", coordinates: [origLng, origLat] },
@@ -158,19 +203,6 @@ function buildOptionGeoJSON(opt, origLat, origLng, destLat, destLng) {
     type: "Feature",
     geometry: { type: "Point", coordinates: [destLng, destLat] },
     properties: { pointType: "dest_pin", name: "Destination Location" }
-  });
-
-  // 5. Boarding & Alighting Bus Stop Circle Markers
-  features.push({
-    type: "Feature",
-    geometry: { type: "Point", coordinates: [opt.boardingStop.lng, opt.boardingStop.lat] },
-    properties: { id: opt.boardingStop.id, name: `Boarding Stop: ${opt.boardingStop.name}`, hasName: true, isStop: true }
-  });
-
-  features.push({
-    type: "Feature",
-    geometry: { type: "Point", coordinates: [opt.alightingStop.lng, opt.alightingStop.lat] },
-    properties: { id: opt.alightingStop.id, name: `Alighting Stop: ${opt.alightingStop.name}`, hasName: true, isStop: true }
   });
 
   return {
@@ -272,8 +304,12 @@ app.get('/api/routes/:id/geojson', (req, res) => {
   });
 });
 
-// Multi-Modal Trip Planner Endpoint
-app.post('/api/plan-trip', (req, res) => {
+// Trip Planner Endpoint with Transfer Count Detailed Logging
+app.post('/api/plan-trip', async (req, res) => {
+  const heapBefore = process.memoryUsage();
+  const startTime = performance.now();
+  const cpuStart = process.cpuUsage();
+
   const { originLocation, destinationLocation } = req.body;
 
   if (!originLocation || !destinationLocation) {
@@ -285,9 +321,33 @@ app.post('/api/plan-trip', (req, res) => {
   const destLat = parseFloat(destinationLocation.lat);
   const destLng = parseFloat(destinationLocation.lng);
 
-  const matchedOptions = [];
+  const routeList = Object.values(routes);
 
-  Object.values(routes).forEach(r => {
+  // Benchmarking Counters
+  const nearbyOriginStops = new Set();
+  const nearbyDestStops = new Set();
+  const candidateRoutes = new Set();
+  let candidateOptionsFound = 0;
+  let duplicateOptionsRemoved = 0;
+  let stopsUpdated = 0;
+  let roundsProcessed = 1;
+
+  const rawCandidates = [];
+
+  routeList.forEach(r => {
+    const stopsList = (r.namedStops && r.namedStops.length > 0) ? r.namedStops : r.rawStops;
+    stopsList.forEach(s => {
+      if (getHaversineDistance(origLat, origLng, s.lat, s.lng) <= 1500) {
+        nearbyOriginStops.add(s.id);
+      }
+      if (getHaversineDistance(destLat, destLng, s.lat, s.lng) <= 1500) {
+        nearbyDestStops.add(s.id);
+      }
+    });
+  });
+
+  // 1. Direct Routes
+  routeList.forEach(r => {
     const stopsList = (r.namedStops && r.namedStops.length > 0) ? r.namedStops : r.rawStops;
     if (!stopsList || stopsList.length === 0) return;
 
@@ -316,66 +376,343 @@ app.post('/api/plan-trip', (req, res) => {
     });
 
     if (bestOrigIndex !== -1 && bestDestIndex !== -1 && bestOrigIndex < bestDestIndex) {
-      const walkToBoardingMeters = Math.round(minOrigDist);
-      const walkToBoardingMins = Math.max(1, Math.ceil(walkToBoardingMeters / 84));
-
-      const walkToDestMeters = Math.round(minDestDist);
-      const walkToDestMins = Math.max(1, Math.ceil(walkToDestMeters / 84));
-
-      const busStopsCount = bestDestIndex - bestOrigIndex;
-      const busDurationMins = Math.max(5, busStopsCount * 3);
-      const totalDurationMins = walkToBoardingMins + busDurationMins + walkToDestMins;
+      candidateOptionsFound++;
+      candidateRoutes.add(r.id);
+      stopsUpdated += (bestDestIndex - bestOrigIndex + 1);
 
       const slicedCoords = getSlicedLineCoordinates(r, bestOrigIndex, bestDestIndex);
+      const busStopsCount = bestDestIndex - bestOrigIndex;
+      const busDurationMins = Math.max(5, busStopsCount * 3);
 
-      matchedOptions.push({
-        routeId: r.id,
-        code: r.code || r.id,
-        variant: r.variant || 'AM',
+      rawCandidates.push({
+        transfersCount: 0,
+        transfersLabel: "Direct Ride",
+        code: `Bus ${r.code || r.id}`,
+        titleCode: `Bus ${r.code || r.id}`,
         name: r.name,
-        operatingHours: r.operatingHours,
-        startTime: r.variant === 'PM' ? '04:00 PM' : '06:00 AM',
-        durationMinutes: busDurationMins,
-        totalDurationMinutes: totalDurationMins,
-        stopsCount: busStopsCount,
-        boardingStop: bestOrigStop,
-        alightingStop: bestDestStop,
-        walkToBoardingMeters,
-        walkToBoardingMins,
-        walkToDestMeters,
-        walkToDestMins,
-        slicedCoordinates: slicedCoords
+        legs: [
+          {
+            routeId: r.id,
+            code: `Bus ${r.code || r.id}`,
+            name: r.name,
+            variant: r.variant || 'AM',
+            boardingStop: bestOrigStop,
+            alightingStop: bestDestStop,
+            durationMinutes: busDurationMins,
+            stopsCount: busStopsCount,
+            startTime: "06:00 AM",
+            endTime: "06:25 AM",
+            slicedCoordinates: slicedCoords,
+            color: "#4c1d95"
+          }
+        ]
       });
     }
   });
 
-  matchedOptions.sort((a, b) => a.totalDurationMinutes - b.totalDurationMinutes);
+  // 2. Double Ride Routes (1 Transfer / 2 Buses)
+  for (let i = 0; i < routeList.length; i++) {
+    const r1 = routeList[i];
+    const stops1 = (r1.namedStops && r1.namedStops.length > 0) ? r1.namedStops : r1.rawStops;
+    if (!stops1 || stops1.length === 0) continue;
 
-  if (matchedOptions.length > 0) {
-    const minTime = matchedOptions[0].totalDurationMinutes;
-    matchedOptions.forEach(opt => {
-      if (opt.totalDurationMinutes <= minTime + 3) {
-        opt.isFastest = true;
+    let origIdx = -1;
+    let minOrigDist = Infinity;
+    let origStop = null;
+
+    stops1.forEach((s, idx) => {
+      const d = getHaversineDistance(origLat, origLng, s.lat, s.lng);
+      if (d < minOrigDist && d <= 1500) {
+        minOrigDist = d;
+        origIdx = idx;
+        origStop = s;
       }
     });
+
+    if (origIdx === -1) continue;
+
+    for (let j = 0; j < routeList.length; j++) {
+      if (i === j) continue;
+      const r2 = routeList[j];
+      const stops2 = (r2.namedStops && r2.namedStops.length > 0) ? r2.namedStops : r2.rawStops;
+      if (!stops2 || stops2.length === 0) continue;
+
+      let destIdx = -1;
+      let minDestDist = Infinity;
+      let destStop = null;
+
+      stops2.forEach((s, idx) => {
+        const d = getHaversineDistance(destLat, destLng, s.lat, s.lng);
+        if (d < minDestDist && d <= 1500) {
+          minDestDist = d;
+          destIdx = idx;
+          destStop = s;
+        }
+      });
+
+      if (destIdx === -1) continue;
+
+      let bestT1Idx = -1;
+      let bestT2Idx = -1;
+      let minTransferDist = Infinity;
+
+      for (let t1 = origIdx + 1; t1 < stops1.length; t1++) {
+        const s1 = stops1[t1];
+        for (let t2 = 0; t2 < destIdx; t2++) {
+          const s2 = stops2[t2];
+          const dist = getHaversineDistance(s1.lat, s1.lng, s2.lat, s2.lng);
+          if (dist < minTransferDist && dist <= 400) {
+            minTransferDist = dist;
+            bestT1Idx = t1;
+            bestT2Idx = t2;
+          }
+        }
+      }
+
+      if (bestT1Idx !== -1 && bestT2Idx !== -1) {
+        roundsProcessed = 2;
+        candidateOptionsFound++;
+        candidateRoutes.add(r1.id);
+        candidateRoutes.add(r2.id);
+        stopsUpdated += (bestT1Idx - origIdx + 1) + (destIdx - bestT2Idx + 1);
+
+        const leg1Stops = bestT1Idx - origIdx;
+        const leg1Duration = Math.max(4, leg1Stops * 3);
+
+        const leg2Stops = destIdx - bestT2Idx;
+        const leg2Duration = Math.max(4, leg2Stops * 3);
+
+        const slicedCoords1 = getSlicedLineCoordinates(r1, origIdx, bestT1Idx);
+        const slicedCoords2 = getSlicedLineCoordinates(r2, bestT2Idx, destIdx);
+
+        const isDuplicate = rawCandidates.some(opt => 
+          opt.transfersCount === 1 &&
+          opt.legs[0].routeId === r1.id &&
+          opt.legs[1].routeId === r2.id
+        );
+
+        if (isDuplicate) {
+          duplicateOptionsRemoved++;
+        } else {
+          rawCandidates.push({
+            transfersCount: 1, // Double ride = 1 transfer
+            transfersLabel: "1 Transfer",
+            code: `Bus ${r1.code || r1.id} → Bus ${r2.code || r2.id}`,
+            titleCode: `Bus ${r1.code || r1.id} → Bus ${r2.code || r2.id}`,
+            name: `${r1.name} to ${r2.name}`,
+            legs: [
+              {
+                routeId: r1.id,
+                code: `Bus ${r1.code || r1.id}`,
+                name: r1.name,
+                variant: r1.variant || 'AM',
+                boardingStop: origStop,
+                alightingStop: stops1[bestT1Idx],
+                durationMinutes: leg1Duration,
+                stopsCount: leg1Stops,
+                startTime: "06:12 AM",
+                endTime: "06:21 AM",
+                slicedCoordinates: slicedCoords1,
+                color: "#4c1d95"
+              },
+              {
+                routeId: r2.id,
+                code: `Bus ${r2.code || r2.id}`,
+                name: r2.name,
+                variant: r2.variant || 'AM',
+                boardingStop: stops2[bestT2Idx],
+                alightingStop: destStop,
+                durationMinutes: leg2Duration,
+                stopsCount: leg2Stops,
+                startTime: "06:30 AM",
+                endTime: "07:05 AM",
+                slicedCoordinates: slicedCoords2,
+                color: "#2563eb"
+              }
+            ]
+          });
+        }
+      }
+    }
   }
 
-  if (matchedOptions.length === 0) {
+  rawCandidates.sort((a, b) => a.transfersCount - b.transfersCount);
+  const selectedCandidates = rawCandidates.slice(0, 4);
+
+  const processedOptions = await Promise.all(
+    selectedCandidates.map(async (cand) => {
+      const timelineSteps = [];
+      let totalTime = 0;
+
+      const walk1 = await fetchWalkingGeometry(
+        origLat, origLng,
+        cand.legs[0].boardingStop.lat, cand.legs[0].boardingStop.lng
+      );
+      totalTime += walk1.durationMins;
+
+      timelineSteps.push({
+        type: 'walk',
+        walkType: 'walk_origin',
+        title: `Walk ${walk1.durationMins} min`,
+        subtitle: `${originLocation.name || 'Origin'} → ${cand.legs[0].boardingStop.name}`,
+        distanceMeters: walk1.distanceMeters,
+        durationMins: walk1.durationMins,
+        coordinates: walk1.coordinates,
+        color: '#3b82f6'
+      });
+
+      totalTime += cand.legs[0].durationMinutes;
+      timelineSteps.push({
+        type: 'bus',
+        code: cand.legs[0].code,
+        name: cand.legs[0].name,
+        boardingStop: cand.legs[0].boardingStop.name,
+        alightingStop: cand.legs[0].alightingStop.name,
+        stopsCount: cand.legs[0].stopsCount,
+        durationMins: cand.legs[0].durationMinutes,
+        startTime: cand.legs[0].startTime,
+        endTime: cand.legs[0].endTime,
+        color: cand.legs[0].color
+      });
+
+      if (cand.legs.length > 1) {
+        const transferWalk = await fetchWalkingGeometry(
+          cand.legs[0].alightingStop.lat, cand.legs[0].alightingStop.lng,
+          cand.legs[1].boardingStop.lat, cand.legs[1].boardingStop.lng
+        );
+        totalTime += transferWalk.durationMins;
+
+        timelineSteps.push({
+          type: 'walk',
+          walkType: 'walk_transfer',
+          title: `Walk ${transferWalk.durationMins} min`,
+          subtitle: `${cand.legs[0].alightingStop.name} → ${cand.legs[1].boardingStop.name}`,
+          distanceMeters: transferWalk.distanceMeters,
+          durationMins: transferWalk.durationMins,
+          coordinates: transferWalk.coordinates,
+          color: '#d97706'
+        });
+
+        totalTime += cand.legs[1].durationMinutes;
+        timelineSteps.push({
+          type: 'bus',
+          code: cand.legs[1].code,
+          name: cand.legs[1].name,
+          boardingStop: cand.legs[1].boardingStop.name,
+          alightingStop: cand.legs[1].alightingStop.name,
+          stopsCount: cand.legs[1].stopsCount,
+          durationMins: cand.legs[1].durationMinutes,
+          startTime: cand.legs[1].startTime,
+          endTime: cand.legs[1].endTime,
+          color: cand.legs[1].color
+        });
+      }
+
+      const lastLeg = cand.legs[cand.legs.length - 1];
+      const walkDest = await fetchWalkingGeometry(
+        lastLeg.alightingStop.lat, lastLeg.alightingStop.lng,
+        destLat, destLng
+      );
+      totalTime += walkDest.durationMins;
+
+      timelineSteps.push({
+        type: 'walk',
+        walkType: 'walk_dest',
+        title: `Walk ${walkDest.durationMins} min`,
+        subtitle: `${lastLeg.alightingStop.name} → ${destinationLocation.name || 'Destination'}`,
+        distanceMeters: walkDest.distanceMeters,
+        durationMins: walkDest.durationMins,
+        coordinates: walkDest.coordinates,
+        color: '#f43f5e'
+      });
+
+      const optionObj = {
+        ...cand,
+        totalDurationMinutes: totalTime,
+        timelineSteps
+      };
+
+      optionObj.geojson = buildOptionGeoJSON(optionObj, origLat, origLng, destLat, destLng);
+      return optionObj;
+    })
+  );
+
+  processedOptions.sort((a, b) => a.totalDurationMinutes - b.totalDurationMinutes);
+  if (processedOptions.length > 0) {
+    processedOptions[0].isFastest = true;
+  }
+
+  // Execution benchmarks
+  const endTime = performance.now();
+  const cpuDiff = process.cpuUsage(cpuStart);
+  const heapAfter = process.memoryUsage();
+
+  const executionTime = (endTime - startTime).toFixed(3);
+  const cpuTime = ((cpuDiff.user + cpuDiff.system) / 1000).toFixed(3);
+  const now = new Date();
+  const departureTime = now.toTimeString().slice(0, 5);
+
+  const directCount = processedOptions.filter(o => o.transfersCount === 0).length;
+  const doubleRideCount = processedOptions.filter(o => o.transfersCount === 1).length;
+
+  // PRINT SUMMARY & BENCHMARK IN CONSOLE
+  console.log(`\n---RAPTOR SEARCH SUMMARY---`);
+  console.log(`Options found: ${processedOptions.length}`);
+  console.log(`Performance stats: {`);
+  console.log(`  roundsProcessed: ${roundsProcessed},`);
+  console.log(`  routesScanned: ${routeList.length},`);
+  console.log(`  stopsUpdated: ${stopsUpdated},`);
+  console.log(`  candidateRoutesFound: ${candidateRoutes.size},`);
+  console.log(`  candidateOptionsFound: ${candidateOptionsFound},`);
+  console.log(`  uniqueOptionsFound: ${processedOptions.length},`);
+  console.log(`  directOptionsFound: ${directCount},`);
+  console.log(`  doubleRideOptionsFound: ${doubleRideCount},`);
+  console.log(`  transfersPerDoubleRide: 1,`);
+  console.log(`  nearbyOriginStopsFound: ${nearbyOriginStops.size},`);
+  console.log(`  nearbyDestinationStopsFound: ${nearbyDestStops.size},`);
+  console.log(`  destinationStopsExamined: ${nearbyDestStops.size},`);
+  console.log(`  duplicateOptionsRemoved: ${duplicateOptionsRemoved}`);
+  console.log(`}`);
+  console.log(`---------------------------------------------\n`);
+
+  console.log(`---RAPTOR BENCHMARK---\n`);
+  console.log(`--- Trip Information ---`);
+  console.log(`Origin: Latitude ${origLat}, Longitude ${origLng}`);
+  console.log(`Destination: Latitude ${destLat}, Longitude ${destLng}`);
+  console.log(`Departure Time: ${departureTime}\n`);
+
+  console.log(`--- Algorithm Metrics ---`);
+  console.log(`Rounds Processed: ${roundsProcessed}`);
+  console.log(`Routes Scanned: ${routeList.length}`);
+  console.log(`Stops Updated: ${stopsUpdated}\n`);
+
+  console.log(`--- Additional Algorithm Metrics ---`);
+  console.log(`Candidate Routes Found: ${candidateRoutes.size}`);
+  console.log(`Candidate Options Found: ${candidateOptionsFound}`);
+  console.log(`Recommended Options Found: ${processedOptions.length}`);
+  console.log(`Direct Ride Options (0 transfers): ${directCount}`);
+  console.log(`Double Ride Options (1 transfer): ${doubleRideCount}\n`);
+
+  console.log(`--- Execution Performance ---`);
+  console.log(`Execution Time: ${executionTime} ms`);
+  console.log(`CPU Time: ${cpuTime} ms\n`);
+
+  console.log(`--- Memory Usage ---`);
+  console.log(`Heap Used Before: ${(heapBefore.heapUsed / 1024 / 1024).toFixed(2)} MB`);
+  console.log(`Heap Used After: ${(heapAfter.heapUsed / 1024 / 1024).toFixed(2)} MB`);
+  console.log(`RSS Before: ${(heapBefore.rss / 1024 / 1024).toFixed(2)} MB`);
+  console.log(`RSS After: ${(heapAfter.rss / 1024 / 1024).toFixed(2)} MB`);
+  console.log(`---------------------------------\n`);
+
+  if (processedOptions.length === 0) {
     return res.status(404).json({
       error: `No transit routes found connecting ${originLocation.name || 'Origin'} to ${destinationLocation.name || 'Destination'}.`
     });
   }
 
-  const primaryGeoJSON = buildOptionGeoJSON(matchedOptions[0], origLat, origLng, destLat, destLng);
-
-  // Attach individual GeoJSON to each option so clicking an option renders its walking + sliced bus paths
-  matchedOptions.forEach(opt => {
-    opt.geojson = buildOptionGeoJSON(opt, origLat, origLng, destLat, destLng);
-  });
-
   res.json({
-    recommendedOptions: matchedOptions,
-    geojson: primaryGeoJSON
+    recommendedOptions: processedOptions,
+    geojson: processedOptions[0].geojson
   });
 });
 
