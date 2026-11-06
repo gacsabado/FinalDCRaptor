@@ -1,10 +1,10 @@
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
-import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { performance } from 'perf_hooks';
 import { loadRoutesData } from './dataLoader.js';
+import { runRaptor, timeToSeconds, secondsToTime } from './raptor.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,7 +16,7 @@ app.use(cors());
 app.use(express.json());
 
 const dataDir = path.join(__dirname, '../data/routes-main');
-const { routes, stopRoutes } = loadRoutesData(dataDir);
+const { routes, stopRoutes, footpaths } = loadRoutesData(dataDir);
 
 // -------------------------------------------------------------------
 // 1. FAST HAVERSINE & BOUNDING BOX PRE-FILTER
@@ -25,15 +25,17 @@ function getHaversineDistance(lat1, lon1, lat2, lon2) {
   const dLatDeg = Math.abs(lat2 - lat1);
   const dLonDeg = Math.abs(lon2 - lon1);
 
-  // Fast Bounding Box Pre-Filter (1500m ~ 0.015 degrees)
   if (dLatDeg > 0.015 || dLonDeg > 0.015) return Infinity;
 
   const R = 6371000;
-  const dLat = dLatDeg * Math.PI / 180;
-  const dLon = dLonDeg * Math.PI / 180;
-  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-            Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-            Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const dLat = (dLatDeg * Math.PI) / 180;
+  const dLon = (dLonDeg * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return R * c;
 }
@@ -41,6 +43,17 @@ function getHaversineDistance(lat1, lon1, lat2, lon2) {
 function calculateWalkingMinutes(distanceMeters) {
   if (distanceMeters <= 5) return 0;
   return Math.max(1, Math.ceil((distanceMeters / 100) * 2));
+}
+
+function formatTime12H(totalSeconds) {
+  if (totalSeconds === Infinity || totalSeconds === null || isNaN(totalSeconds)) return '06:00 AM';
+  let hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12;
+  hours = hours ? hours : 12;
+  const minsStr = minutes.toString().padStart(2, '0');
+  return `${hours}:${minsStr} ${ampm}`;
 }
 
 // -------------------------------------------------------------------
@@ -57,14 +70,17 @@ async function fetchWalkingGeometry(lat1, lon1, lat2, lon2) {
   const dist = getHaversineDistance(lat1, lon1, lat2, lon2);
   const fallbackDistanceMeters = dist === Infinity ? 0 : Math.round(dist);
   const fallbackResult = {
-    coordinates: [[lon1, lat1], [lon2, lat2]],
+    coordinates: [
+      [lon1, lat1],
+      [lon2, lat2]
+    ],
     distanceMeters: fallbackDistanceMeters,
     durationMins: calculateWalkingMinutes(fallbackDistanceMeters)
   };
 
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 250); // Strict 250ms max network wait
+    const timeoutId = setTimeout(() => controller.abort(), 250);
 
     const url = `https://router.project-osrm.org/route/v1/foot/${lon1},${lat1};${lon2},${lat2}?overview=full&geometries=geojson`;
     const response = await fetch(url, { signal: controller.signal });
@@ -85,7 +101,7 @@ async function fetchWalkingGeometry(lat1, lon1, lat2, lon2) {
       }
     }
   } catch (err) {
-    // Instant fallback to straight line on network latency/timeout
+    // Instant fallback to straight line on latency/timeout
   }
 
   osrmCache.set(cacheKey, fallbackResult);
@@ -97,13 +113,14 @@ async function fetchWalkingGeometry(lat1, lon1, lat2, lon2) {
 // -------------------------------------------------------------------
 const allStopsMap = new Map();
 const stopTransfersIndex = new Map();
+const raptorFootpaths = {};
 
 function buildSpatialIndexes() {
   console.log('Building spatial indexes & pre-calculating transfer map...');
   const allStops = [];
 
   Object.values(routes).forEach(route => {
-    const stopsList = (route.namedStops && route.namedStops.length > 0) ? route.namedStops : route.rawStops;
+    const stopsList = route.namedStops && route.namedStops.length > 0 ? route.namedStops : route.rawStops;
     stopsList.forEach(s => {
       if (!allStopsMap.has(s.id)) {
         allStopsMap.set(s.id, s);
@@ -125,13 +142,30 @@ function buildSpatialIndexes() {
     stopTransfersIndex.set(s1.id, nearby);
   });
 
+  // Combine loaded footpaths with spatial transfer graph for raptor.js
+  Object.keys(footpaths).forEach(k => {
+    raptorFootpaths[k] = [...footpaths[k]];
+  });
+
+  stopTransfersIndex.forEach((nearbyList, stopId) => {
+    if (!raptorFootpaths[stopId]) raptorFootpaths[stopId] = [];
+    nearbyList.forEach(item => {
+      if (!raptorFootpaths[stopId].some(fp => fp.toStopId === item.stop.id)) {
+        raptorFootpaths[stopId].push({
+          toStopId: item.stop.id,
+          durationSeconds: Math.max(60, Math.ceil(item.dist / 1.2))
+        });
+      }
+    });
+  });
+
   console.log(`Pre-indexed ${allStops.length} stops and built transfer graph.`);
 }
 
 buildSpatialIndexes();
 
 function getSlicedLineCoordinates(route, origIndex, destIndex) {
-  const stopsList = (route.namedStops && route.namedStops.length > 0) ? route.namedStops : route.rawStops;
+  const stopsList = route.namedStops && route.namedStops.length > 0 ? route.namedStops : route.rawStops;
   const origStop = stopsList[origIndex];
   const destStop = stopsList[destIndex];
 
@@ -143,9 +177,10 @@ function getSlicedLineCoordinates(route, origIndex, destIndex) {
   if (rawDestIdx === -1) rawDestIdx = rawStops.length - 1;
 
   if (!route.shapeCoordinates || route.shapeCoordinates.length === 0) {
-    const subStops = (rawStops.length > 0 && rawOrigIdx <= rawDestIdx)
-      ? rawStops.slice(rawOrigIdx, rawDestIdx + 1)
-      : stopsList.slice(origIndex, destIndex + 1);
+    const subStops =
+      rawStops.length > 0 && rawOrigIdx <= rawDestIdx
+        ? rawStops.slice(rawOrigIdx, rawDestIdx + 1)
+        : stopsList.slice(origIndex, destIndex + 1);
     return subStops.map(s => [s.lng, s.lat]);
   }
 
@@ -177,11 +212,7 @@ function getSlicedLineCoordinates(route, origIndex, destIndex) {
     return subStops.map(s => [s.lng, s.lat]);
   }
 
-  return [
-    [origStop.lng, origStop.lat],
-    ...sliced,
-    [destStop.lng, destStop.lat]
-  ];
+  return [[origStop.lng, origStop.lat], ...sliced, [destStop.lng, destStop.lat]];
 }
 
 function getAllStopsGeoJSON() {
@@ -192,9 +223,9 @@ function getAllStopsGeoJSON() {
       route.rawStops.forEach(stop => {
         if (!stopsMap.has(stop.id)) {
           stopsMap.set(stop.id, {
-            type: "Feature",
+            type: 'Feature',
             geometry: {
-              type: "Point",
+              type: 'Point',
               coordinates: [stop.lng, stop.lat]
             },
             properties: {
@@ -211,7 +242,7 @@ function getAllStopsGeoJSON() {
   });
 
   return {
-    type: "FeatureCollection",
+    type: 'FeatureCollection',
     features: Array.from(stopsMap.values())
   };
 }
@@ -219,56 +250,56 @@ function getAllStopsGeoJSON() {
 function buildOptionGeoJSON(opt, origLat, origLng, destLat, destLng) {
   const features = [];
 
-  opt.timelineSteps.forEach((step) => {
+  opt.timelineSteps.forEach(step => {
     if (step.type === 'walk' && step.coordinates && step.coordinates.length > 0) {
       features.push({
-        type: "Feature",
+        type: 'Feature',
         geometry: {
-          type: "LineString",
+          type: 'LineString',
           coordinates: step.coordinates
         },
-        properties: { pathType: step.walkType || "walk", title: step.title, color: step.color || '#3b82f6' }
+        properties: { pathType: step.walkType || 'walk', title: step.title, color: step.color || '#3b82f6' }
       });
     }
   });
 
-  opt.legs.forEach((leg) => {
+  opt.legs.forEach(leg => {
     features.push({
-      type: "Feature",
+      type: 'Feature',
       geometry: {
-        type: "LineString",
+        type: 'LineString',
         coordinates: leg.slicedCoordinates
       },
-      properties: { pathType: "bus", title: `Bus ${leg.code} - ${leg.name}`, color: leg.color }
+      properties: { pathType: 'bus', title: `Bus ${leg.code}\n${leg.name}`, color: leg.color }
     });
 
     features.push({
-      type: "Feature",
-      geometry: { type: "Point", coordinates: [leg.boardingStop.lng, leg.boardingStop.lat] },
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [leg.boardingStop.lng, leg.boardingStop.lat] },
       properties: { id: leg.boardingStop.id, name: leg.boardingStop.name, hasName: true, isStop: true }
     });
 
     features.push({
-      type: "Feature",
-      geometry: { type: "Point", coordinates: [leg.alightingStop.lng, leg.alightingStop.lat] },
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [leg.alightingStop.lng, leg.alightingStop.lat] },
       properties: { id: leg.alightingStop.id, name: leg.alightingStop.name, hasName: true, isStop: true }
     });
   });
 
   features.push({
-    type: "Feature",
-    geometry: { type: "Point", coordinates: [origLng, origLat] },
-    properties: { pointType: "origin_pin", name: "Start Location" }
+    type: 'Feature',
+    geometry: { type: 'Point', coordinates: [origLng, origLat] },
+    properties: { pointType: 'origin_pin', name: 'Start Location' }
   });
 
   features.push({
-    type: "Feature",
-    geometry: { type: "Point", coordinates: [destLng, destLat] },
-    properties: { pointType: "dest_pin", name: "Destination Location" }
+    type: 'Feature',
+    geometry: { type: 'Point', coordinates: [destLng, destLat] },
+    properties: { pointType: 'dest_pin', name: 'Destination Location' }
   });
 
   return {
-    type: "FeatureCollection",
+    type: 'FeatureCollection',
     features
   };
 }
@@ -319,26 +350,26 @@ app.get('/api/routes', (req, res) => {
 
 app.get('/api/routes/:id', (req, res) => {
   const route = routes[req.params.id];
-  if (!route) return res.status(404).json({ error: "Route not found" });
+  if (!route) return res.status(404).json({ error: 'Route not found' });
   res.json(route);
 });
 
 app.get('/api/routes/:id/geojson', (req, res) => {
   const route = routes[req.params.id];
-  if (!route) return res.status(404).json({ error: "Route not found" });
+  if (!route) return res.status(404).json({ error: 'Route not found' });
 
-  const lineCoords = route.shapeCoordinates && route.shapeCoordinates.length > 0
-    ? route.shapeCoordinates
-    : route.rawStops.map(s => [s.lng, s.lat]);
+  const lineCoords =
+    route.shapeCoordinates && route.shapeCoordinates.length > 0
+      ? route.shapeCoordinates
+      : route.rawStops.map(s => [s.lng, s.lat]);
 
-  const stopsToRender = (route.namedStops && route.namedStops.length > 0)
-    ? route.namedStops
-    : route.rawStops.filter(s => s.hasName);
+  const stopsToRender =
+    route.namedStops && route.namedStops.length > 0 ? route.namedStops : route.rawStops.filter(s => s.hasName);
 
   const stopPointFeatures = stopsToRender.map(stop => ({
-    type: "Feature",
+    type: 'Feature',
     geometry: {
-      type: "Point",
+      type: 'Point',
       coordinates: [stop.lng, stop.lat]
     },
     properties: {
@@ -351,12 +382,12 @@ app.get('/api/routes/:id/geojson', (req, res) => {
   }));
 
   res.json({
-    type: "FeatureCollection",
+    type: 'FeatureCollection',
     features: [
       {
-        type: "Feature",
+        type: 'Feature',
         geometry: {
-          type: "LineString",
+          type: 'LineString',
           coordinates: lineCoords
         },
         properties: { routeId: route.id, name: route.name }
@@ -367,7 +398,7 @@ app.get('/api/routes/:id/geojson', (req, res) => {
 });
 
 // -------------------------------------------------------------------
-// HIGH-PERFORMANCE TRIP PLANNER ENDPOINT
+// HIGH-PERFORMANCE RAPTOR TRIP PLANNER ENDPOINT
 // -------------------------------------------------------------------
 app.post('/api/plan-trip', async (req, res) => {
   const heapBefore = process.memoryUsage();
@@ -385,217 +416,126 @@ app.post('/api/plan-trip', async (req, res) => {
   const destLat = parseFloat(destinationLocation.lat);
   const destLng = parseFloat(destinationLocation.lng);
 
-  const routeList = Object.values(routes);
+  const allStopsArray = Array.from(allStopsMap.values());
 
-  const nearbyOriginStops = new Set();
-  const nearbyDestStops = new Set();
-  const candidateRoutes = new Set();
+  // 1. Find Candidate Stops near Origin and Destination (sorted by distance)
+  const candidateOriginStops = allStopsArray
+    .map(s => ({ stop: s, dist: getHaversineDistance(origLat, origLng, s.lat, s.lng) }))
+    .filter(item => item.dist <= 1500)
+    .sort((a, b) => a.dist - b.dist)
+    .slice(0, 6);
+
+  const candidateDestStops = allStopsArray
+    .map(s => ({ stop: s, dist: getHaversineDistance(destLat, destLng, s.lat, s.lng) }))
+    .filter(item => item.dist <= 1500)
+    .sort((a, b) => a.dist - b.dist)
+    .slice(0, 6);
+
+  const nearbyOriginStops = new Set(candidateOriginStops.map(c => c.stop.id));
+  const nearbyDestStops = new Set(candidateDestStops.map(c => c.stop.id));
+
   let candidateOptionsFound = 0;
   let duplicateOptionsRemoved = 0;
   let stopsUpdated = 0;
-  let roundsProcessed = 1;
-
+  let maxRoundsProcessed = 0;
+  const candidateRoutes = new Set();
   const rawCandidates = [];
+  const palette = ['#4c1d95', '#2563eb', '#059669', '#d97706', '#7c3aed'];
 
-  routeList.forEach(r => {
-    const stopsList = (r.namedStops && r.namedStops.length > 0) ? r.namedStops : r.rawStops;
-    stopsList.forEach(s => {
-      if (getHaversineDistance(origLat, origLng, s.lat, s.lng) <= 1500) {
-        nearbyOriginStops.add(s.id);
-      }
-      if (getHaversineDistance(destLat, destLng, s.lat, s.lng) <= 1500) {
-        nearbyDestStops.add(s.id);
-      }
-    });
-  });
+  // 2. Execute RAPTOR Algorithm dynamically across Origin-Destination Pairs
+  const departureSec = 21600; // 06:00:00 AM standard departure time
 
-  // 1. Direct Routes
-  routeList.forEach(r => {
-    const stopsList = (r.namedStops && r.namedStops.length > 0) ? r.namedStops : r.rawStops;
-    if (!stopsList || stopsList.length === 0) return;
+  for (const srcItem of candidateOriginStops) {
+    for (const destItem of candidateDestStops) {
+      if (srcItem.stop.id === destItem.stop.id) continue;
 
-    let bestOrigIndex = -1;
-    let minOrigDist = Infinity;
-    let bestOrigStop = null;
+      const raptorResult = runRaptor({
+        sourceStopId: srcItem.stop.id,
+        targetStopId: destItem.stop.id,
+        departureTime: departureSec,
+        routes,
+        stopRoutes,
+        footpaths: raptorFootpaths,
+        maxTransfers: 4
+      });
 
-    let bestDestIndex = -1;
-    let minDestDist = Infinity;
-    let bestDestStop = null;
+      if (raptorResult && raptorResult.journey && raptorResult.journey.length > 0) {
+        const transitLegs = raptorResult.journey.filter(item => item.transferType === 'transit');
+        if (transitLegs.length === 0) continue;
 
-    stopsList.forEach((s, idx) => {
-      const dOrig = getHaversineDistance(origLat, origLng, s.lat, s.lng);
-      if (dOrig < minOrigDist && dOrig <= 1500) {
-        minOrigDist = dOrig;
-        bestOrigIndex = idx;
-        bestOrigStop = s;
-      }
+        candidateOptionsFound++;
+        const journeyMaxRound = Math.max(...raptorResult.journey.map(l => l.round));
+        if (journeyMaxRound > maxRoundsProcessed) {
+          maxRoundsProcessed = journeyMaxRound;
+        }
 
-      const dDest = getHaversineDistance(destLat, destLng, s.lat, s.lng);
-      if (dDest < minDestDist && dDest <= 1500) {
-        minDestDist = dDest;
-        bestDestIndex = idx;
-        bestDestStop = s;
-      }
-    });
+        const parsedLegs = [];
+        let validOption = true;
 
-    if (bestOrigIndex !== -1 && bestDestIndex !== -1 && bestOrigIndex < bestDestIndex) {
-      candidateOptionsFound++;
-      candidateRoutes.add(r.id);
-      stopsUpdated += (bestDestIndex - bestOrigIndex + 1);
+        transitLegs.forEach((tLeg, lIdx) => {
+          const r = routes[tLeg.routeId];
+          if (!r) {
+            validOption = false;
+            return;
+          }
 
-      const slicedCoords = getSlicedLineCoordinates(r, bestOrigIndex, bestDestIndex);
-      const busStopsCount = bestDestIndex - bestOrigIndex;
-      const busDurationMins = Math.max(5, busStopsCount * 7);
+          candidateRoutes.add(r.id);
+          const boardStop = allStopsMap.get(tLeg.fromStop);
+          const alightStop = allStopsMap.get(tLeg.toStop);
 
-      rawCandidates.push({
-        transfersCount: 0,
-        transfersLabel: "Direct Ride",
-        code: `Bus ${r.code || r.id}`,
-        titleCode: `Bus ${r.code || r.id}`,
-        name: r.name,
-        legs: [
-          {
+          const stopsList = r.namedStops && r.namedStops.length > 0 ? r.namedStops : r.rawStops;
+          let boardIdx = stopsList.findIndex(s => s.id === tLeg.fromStop);
+          let alightIdx = stopsList.findIndex(s => s.id === tLeg.toStop);
+
+          if (boardIdx === -1) boardIdx = 0;
+          if (alightIdx === -1) alightIdx = stopsList.length - 1;
+          const stopsCount = Math.max(1, Math.abs(alightIdx - boardIdx));
+
+          stopsUpdated += stopsCount;
+          const slicedCoords = getSlicedLineCoordinates(r, boardIdx, alightIdx);
+          const durationMins = Math.max(1, Math.ceil((tLeg.arrTimeSec - tLeg.depTimeSec) / 60));
+
+          parsedLegs.push({
             routeId: r.id,
             code: `Bus ${r.code || r.id}`,
             name: r.name,
             variant: r.variant || 'AM',
-            boardingStop: bestOrigStop,
-            alightingStop: bestDestStop,
-            durationMinutes: busDurationMins,
-            stopsCount: busStopsCount,
-            startTime: "06:00 AM",
-            endTime: "06:25 AM",
+            boardingStop: boardStop || { id: tLeg.fromStop, name: tLeg.fromStop, lat: 7.07, lng: 125.61 },
+            alightingStop: alightStop || { id: tLeg.toStop, name: tLeg.toStop, lat: 7.07, lng: 125.61 },
+            durationMinutes: durationMins,
+            stopsCount: stopsCount,
+            startTime: formatTime12H(tLeg.depTimeSec),
+            endTime: formatTime12H(tLeg.arrTimeSec),
             slicedCoordinates: slicedCoords,
-            color: "#4c1d95"
-          }
-        ]
-      });
-    }
-  });
+            color: palette[lIdx % palette.length]
+          });
+        });
 
-  // 2. Double Ride Search via Transfer Graph
-  for (let i = 0; i < routeList.length; i++) {
-    const r1 = routeList[i];
-    const stops1 = (r1.namedStops && r1.namedStops.length > 0) ? r1.namedStops : r1.rawStops;
-    if (!stops1 || stops1.length === 0) continue;
+        if (!validOption || parsedLegs.length === 0) continue;
 
-    let origIdx = -1;
-    let minOrigDist = Infinity;
-    let origStop = null;
+        const transfersCount = parsedLegs.length - 1;
+        const routeCodes = parsedLegs.map(l => l.code).join(' → ');
+        const transfersLabel =
+          transfersCount === 0
+            ? 'Direct Ride'
+            : transfersCount === 1
+            ? '1 Transfer'
+            : `${transfersCount} Transfers`;
 
-    stops1.forEach((s, idx) => {
-      const d = getHaversineDistance(origLat, origLng, s.lat, s.lng);
-      if (d < minOrigDist && d <= 1500) {
-        minOrigDist = d;
-        origIdx = idx;
-        origStop = s;
-      }
-    });
-
-    if (origIdx === -1) continue;
-
-    for (let j = 0; j < routeList.length; j++) {
-      if (i === j) continue;
-      const r2 = routeList[j];
-      const stops2 = (r2.namedStops && r2.namedStops.length > 0) ? r2.namedStops : r2.rawStops;
-      if (!stops2 || stops2.length === 0) continue;
-
-      let destIdx = -1;
-      let minDestDist = Infinity;
-      let destStop = null;
-
-      stops2.forEach((s, idx) => {
-        const d = getHaversineDistance(destLat, destLng, s.lat, s.lng);
-        if (d < minDestDist && d <= 1500) {
-          minDestDist = d;
-          destIdx = idx;
-          destStop = s;
-        }
-      });
-
-      if (destIdx === -1) continue;
-
-      let bestT1Idx = -1;
-      let bestT2Idx = -1;
-      let minTransferDist = Infinity;
-
-      for (let t1 = origIdx + 1; t1 < stops1.length; t1++) {
-        const s1 = stops1[t1];
-        const nearbyTransfers = stopTransfersIndex.get(s1.id) || [];
-
-        for (const tr of nearbyTransfers) {
-          const t2Idx = stops2.findIndex(s2 => s2.id === tr.stop.id);
-          if (t2Idx !== -1 && t2Idx < destIdx) {
-            if (tr.dist < minTransferDist) {
-              minTransferDist = tr.dist;
-              bestT1Idx = t1;
-              bestT2Idx = t2Idx;
-            }
-          }
-        }
-      }
-
-      if (bestT1Idx !== -1 && bestT2Idx !== -1) {
-        roundsProcessed = 2;
-        candidateOptionsFound++;
-        candidateRoutes.add(r1.id);
-        candidateRoutes.add(r2.id);
-        stopsUpdated += (bestT1Idx - origIdx + 1) + (destIdx - bestT2Idx + 1);
-
-        const leg1Stops = bestT1Idx - origIdx;
-        const leg1Duration = Math.max(5, leg1Stops * 7);
-
-        const leg2Stops = destIdx - bestT2Idx;
-        const leg2Duration = Math.max(5, leg2Stops * 7);
-
-        const slicedCoords1 = getSlicedLineCoordinates(r1, origIdx, bestT1Idx);
-        const slicedCoords2 = getSlicedLineCoordinates(r2, bestT2Idx, destIdx);
-
-        const isDuplicate = rawCandidates.some(opt => 
-          opt.transfersCount === 1 &&
-          opt.legs[0].routeId === r1.id &&
-          opt.legs[1].routeId === r2.id
+        const isDuplicate = rawCandidates.some(
+          opt => opt.legs.map(l => l.routeId).join('->') === parsedLegs.map(l => l.routeId).join('->')
         );
 
         if (isDuplicate) {
           duplicateOptionsRemoved++;
         } else {
           rawCandidates.push({
-            transfersCount: 1,
-            transfersLabel: "1 Transfer",
-            code: `Bus ${r1.code || r1.id} → Bus ${r2.code || r2.id}`,
-            titleCode: `Bus ${r1.code || r1.id} → Bus ${r2.code || r2.id}`,
-            name: `${r1.name} to ${r2.name}`,
-            legs: [
-              {
-                routeId: r1.id,
-                code: `Bus ${r1.code || r1.id}`,
-                name: r1.name,
-                variant: r1.variant || 'AM',
-                boardingStop: origStop,
-                alightingStop: stops1[bestT1Idx],
-                durationMinutes: leg1Duration,
-                stopsCount: leg1Stops,
-                startTime: "06:12 AM",
-                endTime: "06:21 AM",
-                slicedCoordinates: slicedCoords1,
-                color: "#4c1d95"
-              },
-              {
-                routeId: r2.id,
-                code: `Bus ${r2.code || r2.id}`,
-                name: r2.name,
-                variant: r2.variant || 'AM',
-                boardingStop: stops2[bestT2Idx],
-                alightingStop: destStop,
-                durationMinutes: leg2Duration,
-                stopsCount: leg2Stops,
-                startTime: "06:30 AM",
-                endTime: "07:05 AM",
-                slicedCoordinates: slicedCoords2,
-                color: "#2563eb"
-              }
-            ]
+            transfersCount,
+            transfersLabel,
+            code: routeCodes,
+            titleCode: routeCodes,
+            name: parsedLegs.map(l => l.name).join(' to '),
+            legs: parsedLegs
           });
         }
       }
@@ -605,41 +545,34 @@ app.post('/api/plan-trip', async (req, res) => {
   rawCandidates.sort((a, b) => a.transfersCount - b.transfersCount);
   const selectedCandidates = rawCandidates.slice(0, 4);
 
-  // -------------------------------------------------------------------
-  // FULLY PARALLELIZED OSRM WALK FETCHES ACROSS ALL TOP CANDIDATES
-  // -------------------------------------------------------------------
+  // 3. PARALLELIZED OSRM WALK FETCHES ACROSS CANDIDATES
   const walkPromises = [];
 
   selectedCandidates.forEach(cand => {
-    // 1. Initial walk to board leg 1
+    // Initial walk
     walkPromises.push(
-      fetchWalkingGeometry(
-        origLat, origLng,
-        cand.legs[0].boardingStop.lat, cand.legs[0].boardingStop.lng
-      )
+      fetchWalkingGeometry(origLat, origLng, cand.legs[0].boardingStop.lat, cand.legs[0].boardingStop.lng)
     );
 
-    // 2. Transfer walk if double ride
-    if (cand.legs.length > 1) {
+    // Transfer walks between legs
+    for (let i = 0; i < cand.legs.length - 1; i++) {
       walkPromises.push(
         fetchWalkingGeometry(
-          cand.legs[0].alightingStop.lat, cand.legs[0].alightingStop.lng,
-          cand.legs[1].boardingStop.lat, cand.legs[1].boardingStop.lng
+          cand.legs[i].alightingStop.lat,
+          cand.legs[i].alightingStop.lng,
+          cand.legs[i + 1].boardingStop.lat,
+          cand.legs[i + 1].boardingStop.lng
         )
       );
     }
 
-    // 3. Final walk from last stop to destination
+    // Final walk
     const lastLeg = cand.legs[cand.legs.length - 1];
     walkPromises.push(
-      fetchWalkingGeometry(
-        lastLeg.alightingStop.lat, lastLeg.alightingStop.lng,
-        destLat, destLng
-      )
+      fetchWalkingGeometry(lastLeg.alightingStop.lat, lastLeg.alightingStop.lng, destLat, destLng)
     );
   });
 
-  // Execute all walk queries simultaneously in a single Promise.all
   const walkGeometries = await Promise.all(walkPromises);
 
   let walkIdx = 0;
@@ -647,7 +580,7 @@ app.post('/api/plan-trip', async (req, res) => {
     const timelineSteps = [];
     let totalTime = 0;
 
-    // Leg 1 Walk
+    // Leg 1 Origin Walk
     const walk1 = walkGeometries[walkIdx++];
     totalTime += walk1.durationMins;
     timelineSteps.push({
@@ -661,53 +594,38 @@ app.post('/api/plan-trip', async (req, res) => {
       color: '#3b82f6'
     });
 
-    // Leg 1 Bus
-    totalTime += cand.legs[0].durationMinutes;
-    timelineSteps.push({
-      type: 'bus',
-      code: cand.legs[0].code,
-      name: cand.legs[0].name,
-      boardingStop: cand.legs[0].boardingStop.name,
-      alightingStop: cand.legs[0].alightingStop.name,
-      stopsCount: cand.legs[0].stopsCount,
-      durationMins: cand.legs[0].durationMinutes,
-      startTime: cand.legs[0].startTime,
-      endTime: cand.legs[0].endTime,
-      color: cand.legs[0].color
-    });
-
-    // Transfer Walk (Double Ride)
-    if (cand.legs.length > 1) {
-      const transferWalk = walkGeometries[walkIdx++];
-      totalTime += transferWalk.durationMins;
-      timelineSteps.push({
-        type: 'walk',
-        walkType: 'walk_transfer',
-        title: `Walk ${transferWalk.durationMins} min`,
-        subtitle: `${cand.legs[0].alightingStop.name} → ${cand.legs[1].boardingStop.name}`,
-        distanceMeters: transferWalk.distanceMeters,
-        durationMins: transferWalk.durationMins,
-        coordinates: transferWalk.coordinates,
-        color: '#d97706'
-      });
-
-      // Leg 2 Bus
-      totalTime += cand.legs[1].durationMinutes;
+    cand.legs.forEach((leg, idx) => {
+      totalTime += leg.durationMinutes;
       timelineSteps.push({
         type: 'bus',
-        code: cand.legs[1].code,
-        name: cand.legs[1].name,
-        boardingStop: cand.legs[1].boardingStop.name,
-        alightingStop: cand.legs[1].alightingStop.name,
-        stopsCount: cand.legs[1].stopsCount,
-        durationMins: cand.legs[1].durationMinutes,
-        startTime: cand.legs[1].startTime,
-        endTime: cand.legs[1].endTime,
-        color: cand.legs[1].color
+        code: leg.code,
+        name: leg.name,
+        boardingStop: leg.boardingStop.name,
+        alightingStop: leg.alightingStop.name,
+        stopsCount: leg.stopsCount,
+        durationMins: leg.durationMinutes,
+        startTime: leg.startTime,
+        endTime: leg.endTime,
+        color: leg.color
       });
-    }
 
-    // Final Walk to Destination
+      if (idx < cand.legs.length - 1) {
+        const transferWalk = walkGeometries[walkIdx++];
+        totalTime += transferWalk.durationMins;
+        timelineSteps.push({
+          type: 'walk',
+          walkType: 'walk_transfer',
+          title: `Walk ${transferWalk.durationMins} min`,
+          subtitle: `${leg.alightingStop.name} → ${cand.legs[idx + 1].boardingStop.name}`,
+          distanceMeters: transferWalk.distanceMeters,
+          durationMins: transferWalk.durationMins,
+          coordinates: transferWalk.coordinates,
+          color: '#d97706'
+        });
+      }
+    });
+
+    // Destination Walk
     const walkDest = walkGeometries[walkIdx++];
     totalTime += walkDest.durationMins;
     timelineSteps.push({
@@ -736,7 +654,6 @@ app.post('/api/plan-trip', async (req, res) => {
     processedOptions[0].isFastest = true;
   }
 
-  // Execution Performance Metrics
   const endTime = performance.now();
   const cpuDiff = process.cpuUsage(cpuStart);
   const heapAfter = process.memoryUsage();
@@ -744,23 +661,24 @@ app.post('/api/plan-trip', async (req, res) => {
   const executionTime = (endTime - startTime).toFixed(3);
   const cpuTime = ((cpuDiff.user + cpuDiff.system) / 1000).toFixed(3);
   const now = new Date();
-  const departureTime = now.toTimeString().slice(0, 5);
+  const departureTimeStr = now.toTimeString().slice(0, 5);
 
   const directCount = processedOptions.filter(o => o.transfersCount === 0).length;
   const doubleRideCount = processedOptions.filter(o => o.transfersCount === 1).length;
+  const multiTransferCount = processedOptions.filter(o => o.transfersCount > 1).length;
 
   console.log(`\n---RAPTOR SEARCH SUMMARY---`);
   console.log(`Options found: ${processedOptions.length}`);
   console.log(`Performance stats: {`);
-  console.log(`  roundsProcessed: ${roundsProcessed},`);
-  console.log(`  routesScanned: ${routeList.length},`);
+  console.log(`  roundsProcessed: ${maxRoundsProcessed},`);
+  console.log(`  routesScanned: ${Object.keys(routes).length},`);
   console.log(`  stopsUpdated: ${stopsUpdated},`);
   console.log(`  candidateRoutesFound: ${candidateRoutes.size},`);
   console.log(`  candidateOptionsFound: ${candidateOptionsFound},`);
   console.log(`  uniqueOptionsFound: ${processedOptions.length},`);
   console.log(`  directOptionsFound: ${directCount},`);
   console.log(`  doubleRideOptionsFound: ${doubleRideCount},`);
-  console.log(`  transfersPerDoubleRide: 1,`);
+  console.log(`  multiTransferOptionsFound: ${multiTransferCount},`);
   console.log(`  nearbyOriginStopsFound: ${nearbyOriginStops.size},`);
   console.log(`  nearbyDestinationStopsFound: ${nearbyDestStops.size},`);
   console.log(`  destinationStopsExamined: ${nearbyDestStops.size},`);
@@ -772,11 +690,11 @@ app.post('/api/plan-trip', async (req, res) => {
   console.log(`--- Trip Information ---`);
   console.log(`Origin: Latitude ${origLat}, Longitude ${origLng}`);
   console.log(`Destination: Latitude ${destLat}, Longitude ${destLng}`);
-  console.log(`Departure Time: ${departureTime}\n`);
+  console.log(`Departure Time: ${departureTimeStr}\n`);
 
   console.log(`--- Algorithm Metrics ---`);
-  console.log(`Rounds Processed: ${roundsProcessed}`);
-  console.log(`Routes Scanned: ${routeList.length}`);
+  console.log(`Rounds Processed: ${maxRoundsProcessed}`);
+  console.log(`Routes Scanned: ${Object.keys(routes).length}`);
   console.log(`Stops Updated: ${stopsUpdated}\n`);
 
   console.log(`--- Additional Algorithm Metrics ---`);
@@ -784,7 +702,8 @@ app.post('/api/plan-trip', async (req, res) => {
   console.log(`Candidate Options Found: ${candidateOptionsFound}`);
   console.log(`Recommended Options Found: ${processedOptions.length}`);
   console.log(`Direct Ride Options (0 transfers): ${directCount}`);
-  console.log(`Double Ride Options (1 transfer): ${doubleRideCount}\n`);
+  console.log(`Double Ride Options (1 transfer): ${doubleRideCount}`);
+  console.log(`Multi-Transfer Options (2+ transfers): ${multiTransferCount}\n`);
 
   console.log(`--- Execution Performance ---`);
   console.log(`Execution Time: ${executionTime} ms`);
@@ -799,7 +718,9 @@ app.post('/api/plan-trip', async (req, res) => {
 
   if (processedOptions.length === 0) {
     return res.status(404).json({
-      error: `No transit routes found connecting ${originLocation.name || 'Origin'} to ${destinationLocation.name || 'Destination'}.`
+      error: `No transit routes found connecting ${originLocation.name || 'Origin'} to ${
+        destinationLocation.name || 'Destination'
+      }.`
     });
   }
 
